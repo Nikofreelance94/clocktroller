@@ -50,6 +50,7 @@ const bleState = {
   wfAckResolver: null,
   wfAckCount: 0,
   writeQueue: Promise.resolve(),
+  lowLevelWriteChain: Promise.resolve(),
   rxBuffer: []
 };
 
@@ -311,6 +312,33 @@ function updateBatteryUI(percent) {
   batteryFill.style.background = safe <= 20 ? '#ef4444' : safe <= 45 ? '#f59e0b' : '#22c55e';
 }
 
+// Escritor único y serializado sobre 6e400002: impide colisiones "GATT operation already in progress"
+function bleWriteSliceSafe(slice) {
+  const op = bleState.lowLevelWriteChain.then(async () => {
+    if (!isConnected()) throw new Error('Reloj desconectado durante el envío BLE.');
+    for (let retry = 0; retry < 4; retry++) {
+      try {
+        if (bleState.writeChar.properties.writeWithoutResponse) {
+          await bleState.writeChar.writeValueWithoutResponse(slice);
+        } else {
+          await bleState.writeChar.writeValueWithResponse(slice);
+        }
+        return;
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        if (msg.toLowerCase().includes('in progress') && retry < 3) {
+          await sleep(25);
+          continue;
+        }
+        throw err;
+      }
+    }
+  });
+  // Mantiene la cadena viva incluso si una escritura falla
+  bleState.lowLevelWriteChain = op.catch(() => {});
+  return op;
+}
+
 function sendRawBytes(byteArray, label = '') {
   bleState.writeQueue = bleState.writeQueue
     .then(async () => {
@@ -324,11 +352,7 @@ function sendRawBytes(byteArray, label = '') {
 
       for (let i = 0; i < data.length; i += BLE.CHUNK_SIZE) {
         const chunk = data.slice(i, i + BLE.CHUNK_SIZE);
-        if (bleState.writeChar.properties.writeWithoutResponse) {
-          await bleState.writeChar.writeValueWithoutResponse(chunk);
-        } else {
-          await bleState.writeChar.writeValueWithResponse(chunk);
-        }
+        await bleWriteSliceSafe(chunk);
         if (data.length > BLE.CHUNK_SIZE) {
           await sleep(BLE.CHUNK_DELAY_MS);
         }
@@ -401,7 +425,7 @@ function handleIncomingUartBytes(chunk) {
   }
 }
 
-// Envia ACK corto (0xDC) requerido por el firmware LY735 al recibir tramas 0x15 o 0x20
+// Envía ACK corto (0xDC) requerido por LY735 usando la cola serializada (sin colisiones GATT)
 async function sendHostAck(cmdByte, totalPacketLen) {
   if (!isConnected()) return;
   const ack = new Uint8Array([
@@ -412,11 +436,7 @@ async function sendHostAck(cmdByte, totalPacketLen) {
     0x01
   ]);
   try {
-    if (bleState.writeChar.properties.writeWithoutResponse) {
-      await bleState.writeChar.writeValueWithoutResponse(ack);
-    } else {
-      await bleState.writeChar.writeValueWithResponse(ack);
-    }
+    await bleWriteSliceSafe(ack);
   } catch (err) {
     addLog(`Error enviando ACK 0xDC: ${err.message}`);
   }
@@ -435,12 +455,13 @@ function processCompletePacket(pkt) {
   if (cmd === 0x20 && key === 0x01 && payload.length >= 4) {
     const statusCode = ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
     bleState.wfAckCount++;
-    // Confirmación obligatoria DC 00 05 20 01 00 0C 01 (igual que HiWatchPro)
-    sendHostAck(0x20, pkt.length);
     if (bleState.wfAckResolver) {
+      // Durante la subida, el bucle principal hace await sendHostAck(0x20, 12) en orden estricto
       const resolve = bleState.wfAckResolver;
       bleState.wfAckResolver = null;
-      resolve(statusCode);
+      resolve({ statusCode, pktLen: pkt.length });
+    } else {
+      sendHostAck(0x20, pkt.length);
     }
     return;
   }
@@ -1902,15 +1923,11 @@ function waitForFastAck(timeoutMs = 1500) {
   });
 }
 
-// Envía una trama FitPro en rebanadas de 20 bytes directamente por UART 6e400002
+// Envía una trama FitPro en rebanadas de 20 bytes usando la cola serializada segura
 async function writeUartSlices(frame, sliceDelayMs) {
   for (let i = 0; i < frame.length; i += 20) {
     const slice = frame.slice(i, i + 20);
-    if (bleState.writeChar.properties.writeWithoutResponse) {
-      await bleState.writeChar.writeValueWithoutResponse(slice);
-    } else {
-      await bleState.writeChar.writeValueWithResponse(slice);
-    }
+    await bleWriteSliceSafe(slice);
     if (sliceDelayMs > 0 && i + 20 < frame.length) {
       await sleep(sliceDelayMs);
     }
@@ -1966,15 +1983,23 @@ async function runWatchfaceTransfer(simulateOnly = false) {
         : buildFitProPacket(0x1F, 0x02, [posByte, 0x00, r, g, b, 0x00]);
 
       if (!simulateOnly) {
+        // Espera a que termine cualquier comando pendiente y limpia el buffer de entrada
+        await bleState.writeQueue;
+        await bleState.lowLevelWriteChain;
+        bleState.rxBuffer = [];
+
         addLog(`WATCHFACE INICIO → ${bytesToHex(startFrame)}`);
-        const readyPromise = waitForWatchfaceAck(5000);
+        const readyPromise = waitForWatchfaceAck(6000);
         await writeUartSlices(startFrame, sliceDelayMs);
-        const readyCode = await readyPromise;
-        if (readyCode === null) {
+        const readyRes = await readyPromise;
+        if (!readyRes) {
           throw new Error('El reloj no respondió al inicio (0x20/0x01 = 1000). Reintenta reconectando.');
         }
-        addLog(`Reloj listo para recibir bloques (código ${readyCode}).`);
-        await sleep(80);
+        // Envía y ESPERA el ACK 0xDC antes de mandar el bloque #1 (evita colisión GATT)
+        await sendHostAck(0x20, readyRes.pktLen);
+        await sleep(12);
+        addLog(`Reloj listo para recibir bloques (código ${readyRes.statusCode}).`);
+        wfUploadMeta.textContent = `Bloques: 0 / ${totalBlocks} · Handshake OK (${readyRes.statusCode}) · ACK reloj (0x20): ${bleState.wfAckCount}`;
       } else {
         await sleep(150);
       }
@@ -2012,18 +2037,22 @@ async function runWatchfaceTransfer(simulateOnly = false) {
         const blockFrame = buildFitProPacket(0x1F, 0x01, payload);
 
         if (!simulateOnly) {
-          // Reintenta hasta 2 veces si un bloque no recibe confirmación del reloj
-          let ackCode = null;
+          let ackRes = null;
           for (let attempt = 1; attempt <= 3; attempt++) {
-            const ackPromise = waitForWatchfaceAck(3000);
+            const ackPromise = waitForWatchfaceAck(4000);
             await writeUartSlices(blockFrame, sliceDelayMs);
-            ackCode = await ackPromise;
-            if (ackCode !== null) break;
-            addLog(`Reintentando bloque #${seq} (intento ${attempt + 1}/3)...`);
-            await sleep(120);
+            ackRes = await ackPromise;
+            if (ackRes !== null) {
+              // Envía ACK 0xDC y ESPERA que termine antes del siguiente bloque (igual que HiWatchPro)
+              await sendHostAck(0x20, ackRes.pktLen);
+              await sleep(10);
+              break;
+            }
+            addLog(`Sin ACK en bloque #${seq} (intento ${attempt}/3)...`);
+            await sleep(150);
           }
-          if (ackCode === null) {
-            throw new Error(`El reloj dejó de confirmar en el bloque #${seq} / ${totalBlocks}.`);
+          if (ackRes === null) {
+            throw new Error(`El reloj dejó de confirmar en el bloque #${seq} / ${totalBlocks} (ACKs recibidos: ${bleState.wfAckCount}).`);
           }
         } else {
           await sleep(4);
@@ -2031,7 +2060,7 @@ async function runWatchfaceTransfer(simulateOnly = false) {
 
         bytesSent += chunk.length;
 
-        if (seq % 2 === 0 || seq === totalBlocks) {
+        if (seq === 1 || seq % 2 === 0 || seq === totalBlocks) {
           const pct = Math.min(100, Math.round((bytesSent / bytes.length) * 100));
           const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
           const speedKBs = (bytesSent / 1024 / elapsedSec).toFixed(1);
@@ -2068,8 +2097,13 @@ async function runWatchfaceTransfer(simulateOnly = false) {
         addLog(`WATCHFACE FIN → ${bytesToHex(endFrame)}`);
         const finalPromise = waitForWatchfaceAck(8000);
         await writeUartSlices(endFrame, sliceDelayMs);
-        const finalCode = await finalPromise;
-        addLog(`Respuesta final del reloj (0x20/0x01): código ${finalCode} (2 = Aplicada con éxito).`);
+        const finalRes = await finalPromise;
+        if (finalRes) {
+          await sendHostAck(0x20, finalRes.pktLen);
+          addLog(`Respuesta final del reloj (0x20/0x01): código ${finalRes.statusCode} (2 = Aplicada con éxito).`);
+        } else {
+          addLog('Nota: El reloj no devolvió código final 0x20/0x01 tras el cierre (verifica si la esfera se aplicó).');
+        }
       } else {
         await sleep(150);
       }
@@ -2107,7 +2141,9 @@ async function runWatchfaceTransfer(simulateOnly = false) {
   } catch (err) {
     wfUploadStatus.textContent = `Error: ${err.message}`;
     addLog(`Error subiendo esfera: ${err.message}`);
-    showToast('Error durante la subida (revisa Consola)');
+    const lastLines = logBox.textContent.trim().split('\n').slice(-5).join('\n');
+    wfHexPreview.textContent = `ERROR BLE: ${err.message}\n\nÚltimos eventos de la consola:\n${lastLines}`;
+    showToast('Error durante la subida (detalle visible abajo)');
   } finally {
     wfState.uploading = false;
     btnWfCancelUpload.style.display = 'none';
