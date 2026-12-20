@@ -1,6 +1,7 @@
 // =========================================================================
 // CLOCKTROLLER — Fase 1: Control total del hardware LY716 / FitPro
 // Archivo principal de lógica (Web Bluetooth + Ajustes + Alarmas + Actividad + Clima)
+// Actualización: Sincronización multiprueba y decodificador ampliado para pasos (0x15)
 // =========================================================================
 
 // -------------------------------------------------------------------------
@@ -325,7 +326,7 @@ function sendRawBytes(byteArray, label = '') {
   return bleState.writeQueue;
 }
 
-// Reensambla notificaciones de 6e400003 incluso si llegan divididas en varios bloques
+// Reensambla notificaciones de 6e400003 incluso si llegan divididas o encadenadas
 function handleIncomingUartBytes(chunk) {
   addLog(`RELOJ ← ${bytesToHex(chunk)}`);
 
@@ -335,25 +336,53 @@ function handleIncomingUartBytes(chunk) {
     return;
   }
 
-  // Si llega inicio de paquete 0xCD, reiniciamos el buffer
-  if (chunk[0] === 0xCD) {
-    bleState.rxBuffer = Array.from(chunk);
-  } else if (bleState.rxBuffer.length > 0) {
-    bleState.rxBuffer.push(...chunk);
+  // Acumulamos en el buffer evitando descartar bytes sobrantes si llegan 2 tramas juntas
+  if (bleState.rxBuffer.length === 0) {
+    const startIdx = chunk.indexOf(0xCD);
+    if (startIdx === -1) return;
+    bleState.rxBuffer = Array.from(chunk.slice(startIdx));
   } else {
-    return;
+    // Si la trama anterior parecía incompleta y llegó una cabecera 0xCD nueva tras un fallo
+    if (chunk[0] === 0xCD && bleState.rxBuffer.length >= 3) {
+      const prevExpected = 3 + ((bleState.rxBuffer[1] << 8) | bleState.rxBuffer[2]);
+      if (bleState.rxBuffer.length > prevExpected) {
+        bleState.rxBuffer = Array.from(chunk);
+      } else {
+        bleState.rxBuffer.push(...chunk);
+      }
+    } else {
+      bleState.rxBuffer.push(...chunk);
+    }
   }
 
-  // Verificamos si ya tenemos el paquete completo según los bytes de longitud [1..2]
-  if (bleState.rxBuffer.length >= 3) {
+  // Extrae todas las tramas completas disponibles en el buffer
+  while (bleState.rxBuffer.length >= 3) {
+    if (bleState.rxBuffer[0] !== 0xCD) {
+      const nextCd = bleState.rxBuffer.indexOf(0xCD);
+      if (nextCd === -1) {
+        bleState.rxBuffer = [];
+        break;
+      }
+      bleState.rxBuffer = bleState.rxBuffer.slice(nextCd);
+      if (bleState.rxBuffer.length < 3) break;
+    }
+
     const bodyLen = (bleState.rxBuffer[1] << 8) | bleState.rxBuffer[2];
     const expectedTotal = 3 + bodyLen;
 
-    if (bleState.rxBuffer.length >= expectedTotal) {
-      const fullPacket = new Uint8Array(bleState.rxBuffer.slice(0, expectedTotal));
-      bleState.rxBuffer = [];
-      processCompletePacket(fullPacket);
+    // Protección contra longitud corrupta
+    if (bodyLen < 5 || bodyLen > 512) {
+      bleState.rxBuffer.shift();
+      continue;
     }
+
+    if (bleState.rxBuffer.length < expectedTotal) {
+      break; // Faltan fragmentos por llegar
+    }
+
+    const fullPacket = new Uint8Array(bleState.rxBuffer.slice(0, expectedTotal));
+    bleState.rxBuffer = bleState.rxBuffer.slice(expectedTotal);
+    processCompletePacket(fullPacket);
   }
 }
 
@@ -366,9 +395,18 @@ function processCompletePacket(pkt) {
   const valLen = (pkt[6] << 8) | pkt[7];
   const payload = pkt.slice(8, 8 + valLen);
 
-  // Comando 0x15: Actividad física / pasos en tiempo real o historial
-  if (cmd === 0x15) {
-    decodeActivityPacket(pkt, key, payload);
+  // Comando 0x15 (y variantes 0x16/0x17 usadas por algunos clones FitPro)
+  if (cmd === 0x15 || cmd === 0x16 || cmd === 0x17) {
+    decodeActivityPacket(pkt, cmd, key, payload);
+  } else {
+    // Muestra en el inspector si el reloj respondió con otro comando inesperado
+    addLog(`Trama recibida: Cmd 0x${cmd.toString(16).toUpperCase()}, Clave 0x${key.toString(16).toUpperCase()} (${valLen}B).`);
+    if (!activityState.lastRawPacket) {
+      packetInspector.textContent = [
+        `Última trama recibida (no es 0x15): ${bytesToHex(pkt)}`,
+        `Cmd: 0x${cmd.toString(16).padStart(2, '0').toUpperCase()} | Clave: 0x${key.toString(16).padStart(2, '0').toUpperCase()} | Largo: ${valLen}B`
+      ].join('\n');
+    }
   }
 }
 
@@ -403,13 +441,11 @@ async function readDeviceInfoAndBattery(server) {
     const batChar = await batService.getCharacteristic(BLE.BATTERY_LEVEL);
     bleState.batteryChar = batChar;
 
-    // Lectura inmediata
     const initialVal = await batChar.readValue();
     const pct = initialVal.getUint8(0);
     updateBatteryUI(pct);
     addLog(`Batería inicial (0x2A19): ${pct}%`);
 
-    // Suscripción a cambios automáticos
     if (batChar.properties.notify) {
       await batChar.startNotifications();
       batChar.addEventListener('characteristicvaluechanged', ev => {
@@ -461,13 +497,10 @@ btnConnect.addEventListener('click', async () => {
     addLog('Conexión BLE lista en canal 6e400001.');
 
     // Secuencia automática al conectar:
-    // 1) Ficha técnica y batería automática
     await readDeviceInfoAndBattery(bleState.server);
-    // 2) Activar permisos de notificaciones
     await sendEnablePermissions();
-    // 3) Sincronizar hora actual
     await sendSyncTime();
-    // 4) Enviar clima automáticamente si la opción está activa
+
     if (settings.weatherAutoConnect) {
       if (!weatherData) {
         await fetchWeatherByCoords(settings.weatherLat, settings.weatherLon, settings.weatherCity);
@@ -476,6 +509,10 @@ btnConnect.addEventListener('click', async () => {
         await sendWeatherToWatch(false);
       }
     }
+
+    // Solicita los pasos actuales automáticamente al conectar
+    await sleep(400);
+    await requestStepsSync(false);
 
     showToast('Clocktroller conectado y sincronizado');
   } catch (err) {
@@ -490,16 +527,51 @@ btnDisconnect.addEventListener('click', () => {
 });
 
 // -------------------------------------------------------------------------
-// 6. MÓDULO DE ACTIVIDAD EN VIVO (DECODIFICADOR 0x15)
+// 6. MÓDULO DE ACTIVIDAD EN VIVO (SOLICITUD MULTIPRUEBA + DECODIFICADOR 0x15)
 // -------------------------------------------------------------------------
-function decodeActivityPacket(fullPkt, key, payload) {
-  activityState.lastRawPacket = { fullPkt, key, payload };
+function decodeSingle8ByteBlock(rec, mode) {
+  if (mode === 'ly716') {
+    const fieldA = (rec[0] << 8) | rec[1];
+    const fieldB = (rec[2] << 8) | rec[3];
+    const fieldC = (rec[4] << 8) | rec[5];
+    const fieldD = (rec[6] << 8) | rec[7];
+
+    const steps = fieldC > 0 ? fieldC : fieldA;
+    const calories = fieldA > 0 && fieldC > 0 ? fieldA : Math.round(steps * 0.035);
+    const distanceKm = fieldB > 0 ? fieldB / 1000 : Number((steps * 0.00068).toFixed(2));
+    return {
+      steps,
+      calories,
+      distanceKm,
+      debug: `A=${fieldA}, B=${fieldB}, C=${fieldC}, D=${fieldD}`
+    };
+  }
+
+  // Perfil FitPro clásico (campos empaquetados por bits en 8 bytes)
+  const stepsStd = ((rec[1] & 0x0F) << 8) | rec[2];
+  const calStd = ((rec[4] & 0x0F) << 8) | rec[5];
+  const distMeters = ((rec[6] & 0x0F) << 8) | rec[7];
+
+  const steps = stepsStd || ((rec[4] << 8) | rec[5]);
+  const calories = calStd > 0 ? calStd : Math.round(steps * 0.035);
+  const distanceKm = distMeters > 0 ? distMeters / 1000 : Number((steps * 0.00068).toFixed(2));
+  return {
+    steps,
+    calories,
+    distanceKm,
+    debug: `stepsStd=${stepsStd}, calStd=${calStd}, distM=${distMeters}`
+  };
+}
+
+function decodeActivityPacket(fullPkt, cmd, key, payload) {
+  activityState.lastRawPacket = { fullPkt, cmd, key, payload };
   const mode = decoderMode.value;
   let steps = activityState.steps;
   let distanceKm = activityState.distanceKm;
   let calories = activityState.calories;
   let dateLabel = new Date().toLocaleDateString('es-CO');
-  let notes = [];
+  let parsed = false;
+  const notes = [];
 
   if (key === 0x02 && payload.length >= 12) {
     // Bytes 0..1: Fecha empaquetada FitPro (year 7b | month 4b | day 5b)
@@ -509,66 +581,78 @@ function decodeActivityPacket(fullPkt, key, payload) {
     const day = d16 & 0x1F;
     dateLabel = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 
-    const recordCount = (payload[2] << 8) | payload[3];
-    const rec = payload.slice(4, 12); // Bloque de 8 bytes
+    const declaredCount = (payload[2] << 8) | payload[3];
+    const availableBlocks = Math.floor((payload.length - 4) / 8);
+    const blocksToRead = Math.max(1, Math.min(declaredCount || availableBlocks, availableBlocks));
 
-    if (mode === 'ly716') {
-      // Perfil calibrado con tu trama LY716 V20400:
-      // [2E 21 | 00 01 | 00 10 00 00 05 48 00 00]
-      const fieldA = (rec[0] << 8) | rec[1]; // Ej: 0x0010 = 16
-      const fieldB = (rec[2] << 8) | rec[3]; // Ej: 0x0000
-      const fieldC = (rec[4] << 8) | rec[5]; // Ej: 0x0548 = 1352
-      const fieldD = (rec[6] << 8) | rec[7]; // Ej: 0x0000
+    let totalSteps = 0;
+    let totalCal = 0;
+    let totalDistKm = 0;
 
-      steps = fieldC > 0 ? fieldC : fieldA;
-      calories = fieldA > 0 && fieldC > 0 ? fieldA : Math.round(steps * 0.035);
-      distanceKm = fieldB > 0 ? fieldB / 1000 : Number((steps * 0.00068).toFixed(2));
-
-      notes.push(`Modo: LY716 (V20400) | Registros: ${recordCount}`);
-      notes.push(`Bloque 8B: A=${fieldA} (0x${fieldA.toString(16)}), B=${fieldB}, C=${fieldC} (0x${fieldC.toString(16)}), D=${fieldD}`);
-    } else {
-      // Perfil FitPro bit-packed clásico
-      const slot = (rec[0] >> 2) & 0x3F;
-      const modeCode = rec[0] & 0x03;
-      const stepsStd = ((rec[1] & 0x0F) << 8) | rec[2];
-      const calStd = ((rec[4] & 0x0F) << 8) | rec[5];
-      const distMeters = ((rec[6] & 0x0F) << 8) | rec[7];
-
-      steps = stepsStd || ((rec[4] << 8) | rec[5]);
-      calories = calStd > 0 ? calStd : Math.round(steps * 0.035);
-      distanceKm = distMeters > 0 ? distMeters / 1000 : Number((steps * 0.00068).toFixed(2));
-      notes.push(`Modo: FitPro Estándar | Franja: #${slot} | Tipo: ${modeCode}`);
+    for (let i = 0; i < blocksToRead; i++) {
+      const offset = 4 + i * 8;
+      const rec = payload.slice(offset, offset + 8);
+      const res = decodeSingle8ByteBlock(rec, mode);
+      totalSteps += res.steps;
+      totalCal += res.calories;
+      totalDistKm += res.distanceKm;
+      notes.push(`Bloque #${i + 1}: ${res.debug}`);
     }
-  } else if (key === 0x06 && payload.length >= 12) {
-    // Paquete de resumen directo en vivo (3 enteros de 32 bits)
-    const v0 = ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
-    const v1 = ((payload[4] << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7]) >>> 0;
-    const v2 = ((payload[8] << 24) | (payload[9] << 16) | (payload[10] << 8) | payload[11]) >>> 0;
-    steps = v0;
-    distanceKm = Number((v1 / 1000).toFixed(2));
-    calories = v2;
-    notes.push('Modo: Resumen en vivo (0x15 0x06)');
+
+    steps = totalSteps;
+    calories = totalCal;
+    distanceKm = Number(totalDistKm.toFixed(2));
+    parsed = true;
+    notes.unshift(`Modo: ${mode === 'ly716' ? 'LY716 (V20400)' : 'FitPro Estándar'} | Bloques leídos: ${blocksToRead}`);
+  } else if ((key === 0x06 || key === 0x0B || key === 0x01 || key === 0x08) && payload.length >= 6) {
+    // Resumen en tiempo real: soporta formatos de 12B (3x uint32), 8B y 6B (3x uint16)
+    if (payload.length >= 12) {
+      const v0 = ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
+      const v1 = ((payload[4] << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7]) >>> 0;
+      const v2 = ((payload[8] << 24) | (payload[9] << 16) | (payload[10] << 8) | payload[11]) >>> 0;
+      steps = v0;
+      distanceKm = Number((v1 > 100 ? v1 / 1000 : v1 / 10).toFixed(2));
+      calories = v2;
+      notes.push(`Resumen en vivo 12B (clave 0x${key.toString(16).toUpperCase()}): u32=[${v0}, ${v1}, ${v2}]`);
+    } else {
+      const u0 = (payload[0] << 8) | payload[1];
+      const u1 = (payload[2] << 8) | payload[3];
+      const u2 = (payload[4] << 8) | payload[5];
+      steps = u0;
+      distanceKm = Number((u1 > 50 ? u1 / 1000 : u1 / 10).toFixed(2));
+      calories = u2;
+      notes.push(`Resumen en vivo ${payload.length}B (clave 0x${key.toString(16).toUpperCase()}): u16=[${u0}, ${u1}, ${u2}]`);
+    }
+    parsed = true;
   } else {
-    notes.push(`Subclave 0x${key.toString(16).toUpperCase()} (${payload.length} bytes)`);
+    // Cualquier otra subclave de 0x15 se muestra desglosada para diagnóstico inmediato
+    const u16s = [];
+    for (let i = 0; i + 1 < payload.length; i += 2) {
+      u16s.push((payload[i] << 8) | payload[i + 1]);
+    }
+    notes.push(`Subclave no mapeada 0x${key.toString(16).padStart(2, '0').toUpperCase()} (${payload.length}B)`);
+    if (u16s.length > 0) notes.push(`Valores 16-bit BE: [${u16s.join(', ')}]`);
   }
 
-  activityState.steps = steps;
-  activityState.distanceKm = distanceKm;
-  activityState.calories = calories;
-  activityState.dateLabel = dateLabel;
+  if (parsed) {
+    activityState.steps = steps;
+    activityState.distanceKm = distanceKm;
+    activityState.calories = calories;
+    activityState.dateLabel = dateLabel;
 
-  // Guardamos punto para el gráfico de barras (máximo últimas 8 lecturas)
-  const labelTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  activityState.history.push({ label: labelTime, steps });
-  if (activityState.history.length > 8) activityState.history.shift();
-
-  renderActivityUI();
+    const labelTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    activityState.history.push({ label: labelTime, steps });
+    if (activityState.history.length > 8) activityState.history.shift();
+    renderActivityUI();
+  }
 
   packetInspector.textContent = [
     `Trama completa (${fullPkt.length}B): ${bytesToHex(fullPkt)}`,
-    `Cmd: 0x15 | Clave: 0x${key.toString(16).padStart(2, '0').toUpperCase()} | Fecha reloj: ${dateLabel}`,
+    `Cmd: 0x${cmd.toString(16).padStart(2, '0').toUpperCase()} | Clave: 0x${key.toString(16).padStart(2, '0').toUpperCase()} | Fecha reloj: ${dateLabel}`,
     ...notes,
-    `Resultado -> Pasos: ${steps} | Distancia: ${distanceKm.toFixed(2)} km | Calorías: ${calories} kcal`
+    parsed
+      ? `Resultado -> Pasos: ${steps} | Distancia: ${distanceKm.toFixed(2)} km | Calorías: ${calories} kcal`
+      : 'Copia esta trama en el chat para calibrar esta subclave exacta.'
   ].join('\n');
 }
 
@@ -584,7 +668,6 @@ function renderActivityUI() {
   activityDateBadge.textContent = activityState.dateLabel;
   stepRingFill.style.strokeDashoffset = String(circumference * (1 - ratio));
 
-  // Renderizado del gráfico de barras
   chartCount.textContent = `${activityState.history.length} lecturas`;
   if (activityState.history.length === 0) {
     activityChart.innerHTML = '<div class="empty-chart">Camina unos pasos o pulsa "Solicitar datos" para ver el gráfico en vivo.</div>';
@@ -612,12 +695,25 @@ function renderActivityUI() {
   });
 }
 
-// Solicitar sincronización de pasos al reloj (CMD 0x15, KEY 0x07)
-btnSyncSteps.addEventListener('click', async () => {
-  const pkt = buildFitProPacket(0x15, 0x07, [0x01]);
-  await sendRawBytes(pkt, 'Solicitar actividad 0x15');
-  showToast('Solicitud de pasos enviada');
-});
+// Secuencia multiprueba para activar y solicitar pasos en variantes LY716 / FitPro
+async function requestStepsSync(showFeedback = true) {
+  if (!isConnected()) return;
+
+  // 1) Solicitud general de sincronización de salud/deporte (0x15 0x07)
+  await sendRawBytes(buildFitProPacket(0x15, 0x07, [0x01]), 'Sync salud 0x15/0x07');
+  await sleep(350);
+
+  // 2) Activar/pedir lectura de pasos actuales (0x15 0x01)
+  await sendRawBytes(buildFitProPacket(0x15, 0x01, [0x01]), 'Pasos actuales 0x15/0x01');
+  await sleep(350);
+
+  // 3) Pedir resumen en vivo de pasos/distancia/calorías (0x15 0x06)
+  await sendRawBytes(buildFitProPacket(0x15, 0x06, [0x01]), 'Resumen vivo 0x15/0x06');
+
+  if (showFeedback) showToast('Solicitudes de pasos enviadas (revisa Actividad o Consola)');
+}
+
+btnSyncSteps.addEventListener('click', () => requestStepsSync(true));
 
 // Botón de prueba usando la trama exacta capturada en tu nRF Connect
 btnTestPacket.addEventListener('click', () => {
@@ -628,8 +724,8 @@ btnTestPacket.addEventListener('click', () => {
 
 decoderMode.addEventListener('change', () => {
   if (activityState.lastRawPacket) {
-    const { fullPkt, key, payload } = activityState.lastRawPacket;
-    decodeActivityPacket(fullPkt, key, payload);
+    const { fullPkt, cmd, key, payload } = activityState.lastRawPacket;
+    decodeActivityPacket(fullPkt, cmd, key, payload);
   }
 });
 
@@ -683,7 +779,6 @@ function saveSettingsFromForm() {
   renderActivityUI();
 }
 
-// A) Sincronizar fecha y hora (CMD 0x12, KEY 0x01)
 async function sendSyncTime() {
   const now = new Date();
   const year   = (now.getFullYear() - 2000) & 0x3F;
@@ -707,16 +802,13 @@ async function sendSyncTime() {
   await sendRawBytes(pkt, 'Hora');
 }
 
-// B) Activar permisos de notificación (CMD 0x12, KEY 0x07)
 async function sendEnablePermissions() {
   const pkt = buildFitProPacket(0x12, 0x07, [1, 1, 1, 1, 1, 1, 1, 1]);
   await sendRawBytes(pkt, 'Permisos notif');
 }
 
-// C) Girar muñeca para encender pantalla (CMD 0x12, KEY 0x09 — 5 bytes)
 async function sendWristWakeSetting() {
   saveSettingsFromForm();
-  // Formato FitPro: [0x00, activar(0/1), horaInicio, horaFin, 0x00]
   const payload = [
     0x00,
     settings.wristEnable ? 0x01 : 0x00,
@@ -728,10 +820,8 @@ async function sendWristWakeSetting() {
   await sendRawBytes(pkt, 'Girar muñeca');
 }
 
-// D) Modo No Molestar (CMD 0x12, KEY 0x0A — 5 bytes)
 async function sendDndSetting() {
   saveSettingsFromForm();
-  // Formato FitPro: [0x00, activar(0/1), horaInicio, horaFin, 0x00]
   const payload = [
     0x00,
     settings.dndEnable ? 0x01 : 0x00,
@@ -743,10 +833,8 @@ async function sendDndSetting() {
   await sendRawBytes(pkt, 'No Molestar');
 }
 
-// E) Recordatorio de sedentarismo (CMD 0x12, KEY 0x05 — 8 bytes)
 async function sendSedentarySetting() {
   saveSettingsFromForm();
-  // En FitPro el intervalo se expresa en bloques de 15 minutos (ej: 60 min = 4)
   const intervalBlocks = Math.max(1, Math.round(settings.sitInterval / 15));
   const payload = [
     0x00,
@@ -755,21 +843,19 @@ async function sendSedentarySetting() {
     intervalBlocks & 0xFF,
     settings.sitStart & 0xFF,
     settings.sitEnd & 0xFF,
-    0x7F, // Todos los días (L-D)
+    0x7F,
     0x00
   ];
   const pkt = buildFitProPacket(0x12, 0x05, payload);
   await sendRawBytes(pkt, 'Sedentarismo');
 }
 
-// F) Formato 12h / 24h (CMD 0x12, KEY 0x11 — 1 byte)
 async function sendTimeFormatSetting() {
   saveSettingsFromForm();
   const pkt = buildFitProPacket(0x12, 0x11, [settings.timeFormat & 0xFF]);
   await sendRawBytes(pkt, settings.timeFormat === 1 ? 'Formato 12h' : 'Formato 24h');
 }
 
-// G) Meta diaria de pasos (CMD 0x12, KEY 0x03 — 4 bytes uint32)
 async function sendStepGoalSetting() {
   saveSettingsFromForm();
   const g = settings.stepGoal >>> 0;
@@ -880,7 +966,6 @@ function renderAlarms() {
     const actions = document.createElement('div');
     actions.className = 'list-item-actions';
 
-    // Interruptor activar/desactivar alarma
     const sw = document.createElement('label');
     sw.className = 'switch';
     const chk = document.createElement('input');
@@ -941,7 +1026,6 @@ btnAddAlarm.addEventListener('click', () => {
   showToast('Alarma añadida (pulsa "Guardar alarmas en el reloj")');
 });
 
-// Empaqueta hasta 8 alarmas activas en bloques de 5 bytes y las graba en el reloj (KEY 0x02)
 btnSyncAlarms.addEventListener('click', async () => {
   const activeAlarms = alarms.filter(a => a.enabled).slice(0, 8);
   const now = new Date();
@@ -955,7 +1039,6 @@ btnSyncAlarms.addEventListener('click', async () => {
     const min   = alarm.minute & 0x3F;
     const id3   = idx & 0x07;
 
-    // 4 bytes empaquetados (32 bits) + 1 byte de repetición
     const packed = (
       (year << 26) |
       (month << 22) |
@@ -965,7 +1048,6 @@ btnSyncAlarms.addEventListener('click', async () => {
       (id3 << 3)
     ) >>> 0;
 
-    // Byte 5: bits 0..6 = días (L-D), bit 7 (0x80) = repetición activa si hay días
     const repeatByte = alarm.daysMask === 0 ? 0x00 : (0x80 | (alarm.daysMask & 0x7F));
 
     payload.push(
@@ -990,7 +1072,6 @@ btnSyncAlarms.addEventListener('click', async () => {
 // 9. MÓDULO DE CLIMA AUTOMÁTICO (OPEN-METEO SIN REGISTRO)
 // -------------------------------------------------------------------------
 function mapWmoCodeToWatch(wmoCode) {
-  // Mapeo desde códigos WMO estándar de Open-Meteo a texto, emoji y código FitPro
   if (wmoCode === 0) return { desc: 'Despejado', emoji: '☀️', watchCode: 0x01 };
   if (wmoCode <= 3) return { desc: 'Parcialmente nublado', emoji: '⛅', watchCode: 0x02 };
   if (wmoCode === 45 || wmoCode === 48) return { desc: 'Niebla', emoji: '🌫️', watchCode: 0x02 };
@@ -1076,17 +1157,14 @@ async function fetchWeatherByCityName(cityName) {
   }
 }
 
-// Envía el clima usando comando nativo FitPro (0x12 0x20) + notificación opcional
 async function sendWeatherToWatch(showFeedback = true) {
   if (!weatherData) {
     const ok = await fetchWeatherByCoords(settings.weatherLat, settings.weatherLon, settings.weatherCity);
     if (!ok) return;
   }
 
-  // Conversión segura de temperaturas con signo a byte (int8)
   const toSignedByte = v => (v < 0 ? 256 + v : v) & 0xFF;
 
-  // Comando nativo de clima FitPro (CMD 0x12, KEY 0x20): [tempActual, tempMin, tempMax, tipoClima]
   const nativeWeatherPkt = buildFitProPacket(0x12, 0x20, [
     toSignedByte(weatherData.temp),
     toSignedByte(weatherData.min),
