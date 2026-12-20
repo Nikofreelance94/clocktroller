@@ -1423,6 +1423,8 @@ const wfVignette = document.getElementById('wfVignette');
 const wfVignetteVal = document.getElementById('wfVignetteVal');
 
 const wfDigitColor = document.getElementById('wfDigitColor');
+const wfFontByteOrder = document.getElementById('wfFontByteOrder');
+const wfPosByteSlot = document.getElementById('wfPosByteSlot');
 const wfShowPreviewClock = document.getElementById('wfShowPreviewClock');
 
 const wfResPreset = document.getElementById('wfResPreset');
@@ -1772,12 +1774,41 @@ function decodeBase64ToBytes(b64) {
 }
 
 function hexColorToRgb(hex) {
-  const clean = hex.replace('#', '');
+  const clean = String(hex || '#ffffff').replace('#', '').trim();
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
   return {
-    r: parseInt(clean.slice(0, 2), 16) || 255,
-    g: parseInt(clean.slice(2, 4), 16) || 255,
-    b: parseInt(clean.slice(4, 6), 16) || 255
+    r: Number.isNaN(r) ? 255 : r,
+    g: Number.isNaN(g) ? 255 : g,
+    b: Number.isNaN(b) ? 255 : b
   };
+}
+
+// Arma el payload de 6 bytes del comando de inicio 0x1F / 0x02 según calibración de posición
+function buildWatchfaceStartPayload() {
+  const posIndexMap = { top: 0, bottom: 1, left: 2, right: 3 };
+  const idx = posIndexMap[wfState.clockPos] ?? 0;
+  const slotMode = wfPosByteSlot ? wfPosByteSlot.value : 'b0_1to4';
+  const { r, g, b } = hexColorToRgb(wfState.digitColor);
+
+  let b0 = 0x01;
+  let b1 = 0x00;
+  if (slotMode === 'b0_1to4') {
+    b0 = idx + 1;
+    b1 = 0x00;
+  } else if (slotMode === 'b0_0to3') {
+    b0 = idx;
+    b1 = 0x00;
+  } else if (slotMode === 'b1_0to3') {
+    b0 = 0x01;
+    b1 = idx;
+  } else if (slotMode === 'b1_1to4') {
+    b0 = 0x01;
+    b1 = idx + 1;
+  }
+
+  return [b0, b1, r & 0xFF, g & 0xFF, b & 0xFF, 0x00];
 }
 
 // Construye los 3,257 bytes de fuentes 'Xc' pintando todos los glifos con el color elegido
@@ -1787,15 +1818,16 @@ function buildColoredFontGlyphs(hexColor) {
   const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
   const hi = (rgb565 >> 8) & 0xFF;
   const lo = rgb565 & 0xFF;
+  const fontLittleEndian = !wfFontByteOrder || wfFontByteOrder.value === 'le';
 
   let off = 0;
   while (off + 14 <= bytes.length && bytes[off] === 0x58 && bytes[off + 1] === 0x63) {
     const w = bytes[off + 2] | (bytes[off + 3] << 8);
     const h = bytes[off + 4] | (bytes[off + 5] << 8);
     const hdrLen = bytes[off + 8] | (bytes[off + 9] << 8);
-    // Actualiza color de primer plano RGB565 en la cabecera de cada glifo
-    bytes[off + 10] = hi;
-    bytes[off + 11] = lo;
+    // La cabecera Xc almacena todos sus campos uint16 (w, h, mode, hdrLen) en Little-Endian
+    bytes[off + 10] = fontLittleEndian ? lo : hi;
+    bytes[off + 11] = fontLittleEndian ? hi : lo;
     const rowBytes = Math.ceil(w / 8);
     off += hdrLen + rowBytes * h;
   }
@@ -1866,16 +1898,16 @@ function packCanvasToRGB565() {
 
   const blockSize = isLy735 ? 200 : (parseInt(wfChunkSize.value, 10) || 180);
   const totalBlocks = Math.ceil(out.length / blockSize);
-  const posCodes = { top: 0x01, bottom: 0x02, left: 0x03, right: 0x04 };
-  const posLabels = { top: '0x01 (Arriba)', bottom: '0x02 (Abajo)', left: '0x03 (Izq)', right: '0x04 (Der)' };
-  const { r, g, b } = hexColorToRgb(wfState.digitColor);
+  const startPayload = buildWatchfaceStartPayload();
+  const fontOrderLabel = wfFontByteOrder && wfFontByteOrder.value === 'be' ? 'Big-Endian' : 'Little-Endian';
+  const fontFgHex = isLy735 ? bytesToHex(out.slice(10, 12)) : '--';
 
   wfSizeLabel.textContent = `${(out.length / 1024).toFixed(1)} KB (${isLy735 ? 'LY735' : 'RGB565'})`;
 
   wfHexPreview.textContent = [
     `Binario ${isLy735 ? 'LY735 completo' : 'RGB565 crudo'}: ${out.length.toLocaleString('es-CO')} bytes (${totalBlocks} bloques de ${blockSize}B)`,
-    `Resolución: ${w}×${h} | Orden: ${bigEndian ? 'Big-Endian (F8 00)' : 'Little-Endian (00 F8)'}`,
-    `Inicio 0x1F/0x02 -> Pos: ${posLabels[wfState.clockPos]} | RGB: (${r},${g},${b}) | Código pos: 0x0${posCodes[wfState.clockPos]}`,
+    `Fondo: ${w}×${h} ${bigEndian ? 'Big-Endian' : 'Little-Endian'} | Dígitos Xc: ${fontOrderLabel} (fg=${fontFgHex})`,
+    `Inicio 0x1F/0x02 -> [${bytesToHex(startPayload)}] (${wfState.digitColor.toUpperCase()})`,
     `Cierre 0x1F/0x03 -> Largo: 0x${out.length.toString(16).toUpperCase().padStart(8, '0')} | Checksum: 0x${totalSum.toString(16).toUpperCase().padStart(8, '0')}`,
     `Primeros 12B píxeles: ${bytesToHex(pixelBytes.slice(0, 12))}`
   ].join('\n');
@@ -1980,18 +2012,14 @@ async function runWatchfaceTransfer(simulateOnly = false) {
       // ================================================================
       // PROTOCOLO EXACTO LY735 (Extraído de tu btsnoop_hci.log)
       // ================================================================
-      const posMap = { top: 0x01, bottom: 0x02, left: 0x03, right: 0x04 };
-      const posByte = posMap[wfState.clockPos] ?? 0x01;
-      const { r, g, b } = hexColorToRgb(wfState.digitColor);
-
-      // PASO 1: Comando de inicio 0x1F / 0x02 -> [pos, 0x00, R, G, B, 0x00]
+      // PASO 1: Comando de inicio 0x1F / 0x02 -> [b0, b1, R, G, B, 0x00]
       wfUploadStatus.textContent = simulateOnly
         ? 'Simulando handshake 0x1F/0x02...'
         : 'Iniciando transferencia en el reloj...';
 
       const startFrame = wfHeaderHex.value.trim()
         ? hexToBytes(wfHeaderHex.value.trim())
-        : buildFitProPacket(0x1F, 0x02, [posByte, 0x00, r, g, b, 0x00]);
+        : buildFitProPacket(0x1F, 0x02, buildWatchfaceStartPayload());
 
       if (!simulateOnly) {
         // Espera a que termine cualquier comando pendiente y limpia el buffer de entrada
