@@ -1941,7 +1941,8 @@ async function runWatchfaceTransfer(simulateOnly = false) {
   const bytes = packCanvasToRGB565();
   const isLy735 = wfChannelSelect.value === 'ly735';
   const blockSize = isLy735 ? 200 : (parseInt(wfChunkSize.value, 10) || 180);
-  const sliceDelayMs = Math.max(2, parseInt(wfDelayMs.value, 10) || 8);
+  const parsedDelay = parseInt(wfDelayMs.value, 10);
+  let sliceDelayMs = Number.isNaN(parsedDelay) ? 0 : Math.max(0, parsedDelay);
   const totalBlocks = Math.ceil(bytes.length / blockSize);
 
   if (!simulateOnly && !isConnected()) {
@@ -1963,6 +1964,16 @@ async function runWatchfaceTransfer(simulateOnly = false) {
 
   const startTime = performance.now();
   let bytesSent = 0;
+  let uploadWakeLock = null;
+
+  // Mantiene la pantalla/pestaña activa para que Chrome no estrangule los temporizadores
+  if (!simulateOnly && 'wakeLock' in navigator) {
+    try {
+      uploadWakeLock = await navigator.wakeLock.request('screen');
+    } catch {
+      // Continúa normalmente si el navegador no concede Wake Lock
+    }
+  }
 
   try {
     if (isLy735) {
@@ -1995,10 +2006,9 @@ async function runWatchfaceTransfer(simulateOnly = false) {
         if (!readyRes) {
           throw new Error('El reloj no respondió al inicio (0x20/0x01 = 1000). Reintenta reconectando.');
         }
-        // Envía y ESPERA el ACK 0xDC antes de mandar el bloque #1 (evita colisión GATT)
+        // Envía y ESPERA el ACK 0xDC antes de mandar el bloque #1 (sin pausa muerta extra)
         await sendHostAck(0x20, readyRes.pktLen);
-        await sleep(12);
-        addLog(`Reloj listo para recibir bloques (código ${readyRes.statusCode}).`);
+        addLog(`Reloj listo para recibir bloques (código ${readyRes.statusCode}, pausa=${sliceDelayMs}ms).`);
         wfUploadMeta.textContent = `Bloques: 0 / ${totalBlocks} · Handshake OK (${readyRes.statusCode}) · ACK reloj (0x20): ${bleState.wfAckCount}`;
       } else {
         await sleep(150);
@@ -2039,23 +2049,25 @@ async function runWatchfaceTransfer(simulateOnly = false) {
         if (!simulateOnly) {
           let ackRes = null;
           for (let attempt = 1; attempt <= 3; attempt++) {
-            const ackPromise = waitForWatchfaceAck(4000);
+            const ackPromise = waitForWatchfaceAck(3500);
             await writeUartSlices(blockFrame, sliceDelayMs);
             ackRes = await ackPromise;
             if (ackRes !== null) {
-              // Envía ACK 0xDC y ESPERA que termine antes del siguiente bloque (igual que HiWatchPro)
+              // Envía ACK 0xDC serializado e inicia inmediatamente el siguiente bloque
               await sendHostAck(0x20, ackRes.pktLen);
-              await sleep(10);
               break;
             }
-            addLog(`Sin ACK en bloque #${seq} (intento ${attempt}/3)...`);
-            await sleep(150);
+            // Freno adaptativo: si el adaptador se saturó en 0ms, sube +3ms automáticamente
+            sliceDelayMs = Math.min(25, sliceDelayMs + 3);
+            wfDelayMs.value = String(sliceDelayMs);
+            addLog(`Sin ACK en bloque #${seq} (intento ${attempt}/3) · Auto-ajuste pausa a ${sliceDelayMs}ms`);
+            await sleep(120);
           }
           if (ackRes === null) {
             throw new Error(`El reloj dejó de confirmar en el bloque #${seq} / ${totalBlocks} (ACKs recibidos: ${bleState.wfAckCount}).`);
           }
         } else {
-          await sleep(4);
+          await sleep(3);
         }
 
         bytesSent += chunk.length;
@@ -2063,11 +2075,13 @@ async function runWatchfaceTransfer(simulateOnly = false) {
         if (seq === 1 || seq % 2 === 0 || seq === totalBlocks) {
           const pct = Math.min(100, Math.round((bytesSent / bytes.length) * 100));
           const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
-          const speedKBs = (bytesSent / 1024 / elapsedSec).toFixed(1);
+          const speedBytesSec = bytesSent / elapsedSec;
+          const speedKBs = (speedBytesSec / 1024).toFixed(2);
+          const etaSec = Math.max(0, Math.round((bytes.length - bytesSent) / Math.max(1, speedBytesSec)));
 
           wfUploadPct.textContent = `${pct}%`;
           wfProgressFill.style.width = `${pct}%`;
-          wfUploadMeta.textContent = `Bloques: ${seq} / ${totalBlocks} · Velocidad: ${speedKBs} KB/s · ACK reloj (0x20): ${bleState.wfAckCount}`;
+          wfUploadMeta.textContent = `Bloques: ${seq}/${totalBlocks} · ${speedKBs} KB/s · Restan ~${etaSec}s · Pausa: ${sliceDelayMs}ms`;
         }
       }
 
@@ -2145,6 +2159,10 @@ async function runWatchfaceTransfer(simulateOnly = false) {
     wfHexPreview.textContent = `ERROR BLE: ${err.message}\n\nÚltimos eventos de la consola:\n${lastLines}`;
     showToast('Error durante la subida (detalle visible abajo)');
   } finally {
+    if (uploadWakeLock) {
+      uploadWakeLock.release().catch(() => {});
+      uploadWakeLock = null;
+    }
     wfState.uploading = false;
     btnWfCancelUpload.style.display = 'none';
     btnWfSimulate.disabled = false;
