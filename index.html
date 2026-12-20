@@ -64,7 +64,7 @@
       <div class="card">
         <div class="card-head">
           <h2>Watchface Studio</h2>
-          <span id="wfChannelBadge" class="mini-badge">Canal 0xFFFF: Sin conectar</span>
+          <span id="wfChannelBadge" class="mini-badge">Protocolo LY735: Listo (240×296)</span>
         </div>
         <p class="sub">
           Diseña el fondo en tiempo real, arrastra tu imagen sobre la pantalla y conviértela a binario <code>RGB565</code>.
@@ -77,13 +77,13 @@
             <div class="watch-crown" title="Corona giratoria"></div>
             <div class="watch-btn-right" title="Botón lateral"></div>
             <div class="watch-bezel">
-              <canvas id="wfCanvas" width="240" height="280" aria-label="Vista previa de esfera"></canvas>
+              <canvas id="wfCanvas" width="240" height="296" aria-label="Vista previa de esfera"></canvas>
             </div>
           </div>
           <div class="stage-meta">
-            <span id="wfResLabel">240 × 280 px</span>
+            <span id="wfResLabel">240 × 296 px</span>
             <span>·</span>
-            <span id="wfSizeLabel">134.4 KB (RGB565)</span>
+            <span id="wfSizeLabel">145.3 KB (LY735)</span>
           </div>
         </div>
 
@@ -253,18 +253,17 @@
       <div class="card">
         <h2>Empaquetador RGB565 y subida BLE</h2>
         <p class="sub">
-          Calibra estos parámetros con tu captura HCI de Android (<code>btsnoop_hci.log</code>) antes de subir al hardware.
+          Calibrado con tu captura real <code>LY735 / V20400</code>: <code>240×296</code> RGB565 Big-Endian + fuentes <code>Xc</code> + protocolo <code>0x1F / 0x20</code> con confirmación por bloque.
         </p>
 
         <div class="grid-2 mt-12">
           <div>
             <label class="field-label" for="wfResPreset">Resolución de pantalla</label>
             <select id="wfResPreset">
-              <option value="240x280" selected>240 × 280 (T900 Ultra 2 común)</option>
+              <option value="240x296" selected>240 × 296 (LY735 / Tu T900 Ultra 2)</option>
+              <option value="240x280">240 × 280</option>
               <option value="240x284">240 × 284</option>
-              <option value="240x286">240 × 286</option>
               <option value="240x240">240 × 240 (Cuadrada)</option>
-              <option value="320x385">320 × 385 (HD)</option>
               <option value="custom">Personalizada...</option>
             </select>
           </div>
@@ -290,25 +289,24 @@
 
         <div class="grid-3">
           <div>
-            <label class="field-label" for="wfChannelSelect">Canal datos</label>
+            <label class="field-label" for="wfChannelSelect">Protocolo BLE</label>
             <select id="wfChannelSelect">
-              <option value="ffff" selected>0xFFFF (FF22)</option>
-              <option value="uart">UART (6e400002)</option>
+              <option value="ly735" selected>LY735 (0x1F/0x20 · UART)</option>
+              <option value="ffff">Crudo 0xFFFF (FF22)</option>
             </select>
           </div>
           <div>
-            <label class="field-label" for="wfChunkSize">Paquete (bytes)</label>
+            <label class="field-label" for="wfChunkSize">Bloque (bytes)</label>
             <select id="wfChunkSize">
-              <option value="20">20 B (Seguro)</option>
-              <option value="64">64 B</option>
+              <option value="200" selected>200 B (Exacto LY735)</option>
+              <option value="180">180 B</option>
               <option value="128">128 B</option>
-              <option value="180" selected>180 B (Rápido)</option>
-              <option value="240">240 B (Máx)</option>
+              <option value="20">20 B</option>
             </select>
           </div>
           <div>
-            <label class="field-label" for="wfDelayMs">Pausa (ms)</label>
-            <input id="wfDelayMs" type="number" min="5" max="150" value="18" />
+            <label class="field-label" for="wfDelayMs">Pausa slice (ms)</label>
+            <input id="wfDelayMs" type="number" min="2" max="100" value="8" />
           </div>
         </div>
 
@@ -338,7 +336,7 @@
             <div id="wfProgressFill" class="progress-fill" style="width: 0%;"></div>
           </div>
           <div id="wfUploadMeta" class="upload-meta">
-            Paquetes: 0 / 0 · Velocidad: -- KB/s · Respuestas 0xFF11: 0
+            Bloques: 0 / 727 · Velocidad: -- KB/s · ACK reloj (0x20): 0
           </div>
         </div>
 
