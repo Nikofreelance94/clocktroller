@@ -243,6 +243,25 @@
           </div>
         </div>
 
+        <div class="grid-2 mt-12">
+          <div>
+            <label class="field-label" for="wfFontByteOrder">Color de dígitos (Xc)</label>
+            <select id="wfFontByteOrder">
+              <option value="le" selected>Little-Endian (Recomendado LY735)</option>
+              <option value="be">Big-Endian (Igual al fondo)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wfPosByteSlot">Byte de posición (0x1F/0x02)</label>
+            <select id="wfPosByteSlot">
+              <option value="b0_1to4" selected>Byte 0: 01–04 ([pos, 00])</option>
+              <option value="b0_0to3">Byte 0: 00–03 ([pos, 00])</option>
+              <option value="b1_0to3">Byte 1: 00–03 ([01, pos])</option>
+              <option value="b1_1to4">Byte 1: 01–04 ([01, pos])</option>
+            </select>
+          </div>
+        </div>
+
         <label class="checkbox-row mt-10">
           <input id="wfShowPreviewClock" type="checkbox" checked />
           <span>Mostrar vista previa de la hora sobre el lienzo (solo referencia visual)</span>
