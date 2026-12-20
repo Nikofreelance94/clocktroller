@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mi Reloj Lab v2 — Control Total LY716</title>
+  <!-- Conectamos el archivo de estilos de la versión 2 -->
+  <link rel="stylesheet" href="styles-v2.css" />
+</head>
+<body>
+  <div class="app">
+
+    <!-- =====================================================
+         ENCABEZADO FIJO: ESTADO, HARDWARE LY716 Y BATERÍA EN VIVO
+         ===================================================== -->
+    <header class="card header-card">
+      <div class="header-top">
+        <div>
+          <div class="title-row">
+            <h1>Mi Reloj Lab</h1>
+            <span id="hwBadge" class="hw-pill">LY716 · --</span>
+          </div>
+          <p class="sub">Control de hardware por Web Bluetooth (Fase 1)</p>
+        </div>
+        <div id="batteryBadge" class="badge" title="Batería en tiempo real (0x2A19)">🔋 --%</div>
+      </div>
+
+      <div class="status-bar">
+        <div class="status-left">
+          <span id="dot" class="dot"></span>
+          <span id="statusText">Desconectado</span>
+        </div>
+        <span id="clockLive" class="clock-live">--:--:--</span>
+      </div>
+
+      <div class="grid-2 mt-12">
+        <button id="btnConnect" class="btn primary">Conectar reloj</button>
+        <button id="btnDisconnect" class="btn danger" disabled>Desconectar</button>
+      </div>
+    </header>
+
+    <!-- =====================================================
+         NAVEGACIÓN POR 5 PESTAÑAS
+         ===================================================== -->
+    <nav class="tabs" aria-label="Secciones de la aplicación">
+      <button class="tab-btn active" data-tab="tab-panel">Panel</button>
+      <button class="tab-btn" data-tab="tab-settings">Ajustes</button>
+      <button class="tab-btn" data-tab="tab-alarms">Alarmas</button>
+      <button class="tab-btn" data-tab="tab-shortcuts">Atajos</button>
+      <button class="tab-btn" data-tab="tab-lab">Lab</button>
+    </nav>
+
+    <!-- =====================================================
+         PESTAÑA 1: PANEL (ACTIVIDAD EN VIVO + CLIMA + CONTROL)
+         ===================================================== -->
+    <section id="tab-panel" class="tab-panel active">
+
+      <!-- TABLERO DE ACTIVIDAD EN VIVO (0x15 + 0x2A19) -->
+      <div class="card">
+        <div class="card-header-row">
+          <h2>Actividad en vivo</h2>
+          <button id="btnSyncActivity" class="btn secondary btn-mini" disabled data-needs-ble>
+            ↻ Sincronizar
+          </button>
+        </div>
+
+        <div class="steps-hero">
+          <div class="steps-main">
+            <span id="statSteps" class="steps-number">0</span>
+            <span class="steps-label">pasos de <strong id="statGoalLabel">5000</strong></span>
+          </div>
+          <span id="statPercent" class="steps-pct">0%</span>
+        </div>
+
+        <div class="progress-track">
+          <div id="stepsProgress" class="progress-fill" style="width: 0%;"></div>
+        </div>
+
+        <div class="metrics-grid mt-12">
+          <div class="metric-box">
+            <span class="metric-icon">📍</span>
+            <strong id="statDistance">0.00 km</strong>
+            <span class="metric-label">Distancia</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-icon">🔥</span>
+            <strong id="statCalories">0 kcal</strong>
+            <span class="metric-label">Calorías</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-icon">🔋</span>
+            <strong id="statBattery">--%</strong>
+            <span class="metric-label">Batería (0x2A19)</span>
+          </div>
+        </div>
+
+        <div id="activityMeta" class="meta-strip mt-12">
+          Esperando paquetes 0x15 del reloj...
+        </div>
+      </div>
+
+      <!-- CLIMA AUTOMÁTICO (OPEN-METEO -> RELOJ) -->
+      <div class="card">
+        <div class="card-header-row">
+          <h2>Clima en tu muñeca</h2>
+          <button id="btnWeatherGeo" class="btn secondary btn-mini">📍 Mi GPS</button>
+        </div>
+
+        <div class="weather-display" id="weatherDisplay">
+          <div class="weather-left">
+            <span id="weatherEmoji" class="weather-emoji">⛅</span>
+            <div>
+              <div id="weatherTemp" class="weather-temp">--°C</div>
+              <div id="weatherDesc" class="weather-desc">Sin consultar todavía</div>
+            </div>
+          </div>
+          <div class="weather-right">
+            <div id="weatherCityLabel" class="weather-city">--</div>
+            <div id="weatherRange" class="weather-range">Min --° / Max --°</div>
+          </div>
+        </div>
+
+        <div class="inline-search mt-12">
+          <input id="weatherCityInput" type="text" placeholder="Ciudad (ej: Bogota, Medellin, Madrid)" value="Bogota" />
+          <button id="btnWeatherFetch" class="btn secondary btn-auto">Consultar</button>
+        </div>
+
+        <label class="field-label" for="weatherMode">Modo de envío al reloj</label>
+        <select id="weatherMode">
+          <option value="native_12">Protocolo nativo LY716 (CMD 0x12 / KEY 0x20)</option>
+          <option value="native_20">Protocolo alternativo FitPro (CMD 0x20 / KEY 0x01)</option>
+          <option value="both_notify">Nativo + Notificación en pantalla (garantizado)</option>
+        </select>
+
+        <label class="checkbox-row">
+          <input id="chkAutoWeather" type="checkbox" checked />
+          <span>Enviar clima automáticamente al conectar el reloj</span>
+        </label>
+
+        <button id="btnSendWeather" class="btn primary mt-12" disabled data-needs-ble>
+          ☁ Enviar clima al reloj ahora
+        </button>
+      </div>
+
+      <!-- ACCIONES RÁPIDAS Y MENSAJE DIRECTO -->
+      <div class="card">
+        <h2>Control rápido y mensajes</h2>
+        <div class="grid-2">
+          <button id="btnFind" class="btn secondary" disabled data-needs-ble>🔔 Hacer sonar</button>
+          <button id="btnTime" class="btn secondary" disabled data-needs-ble>🕒 Sincronizar hora</button>
+        </div>
+
+        <hr class="divider" />
+
+        <label class="field-label" for="appIcon">Ícono en el reloj</label>
+        <select id="appIcon">
+          <option value="1">SMS / Mensaje (0x01)</option>
+          <option value="6">WhatsApp (0x06)</option>
+          <option value="4">Facebook (0x04)</option>
+          <option value="2">WeChat (0x02)</option>
+          <option value="0">Llamada entrante (0x00)</option>
+        </select>
+
+        <label class="field-label" for="msgInput">Texto del mensaje</label>
+        <input
+          id="msgInput"
+          type="text"
+          maxlength="60"
+          placeholder="Escribe un recordatorio o mensaje..."
+          value="Hola desde Mi Reloj Lab v2!"
+        />
+        <div class="char-counter">
+          <span>Tildes y emojis se limpian automáticamente.</span>
+          <span id="charCount">27 / 60</span>
+        </div>
+
+        <button id="btnSendMsg" class="btn primary mt-10" disabled data-needs-ble>
+          Enviar notificación al reloj
+        </button>
+      </div>
+    </section>
+
+    <!-- =====================================================
+         PESTAÑA 2: PANEL DE AJUSTES DEL HARDWARE LY716
+         ===================================================== -->
+    <section id="tab-settings" class="tab-panel">
+
+      <!-- 1. GIRAR MUÑECA PARA ENCENDER PANTALLA (KEY 0x09) -->
+      <div class="card">
+        <div class="switch-header">
+          <div>
+            <h2>Girar muñeca (Pantalla)</h2>
+            <p class="sub">Enciende la pantalla al levantar el brazo (CMD 0x12 · KEY 0x09).</p>
+          </div>
+          <label class="switch">
+            <input id="setRaiseEnable" type="checkbox" checked />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div>
+            <label class="field-label" for="setRaiseStart">Desde (hora 0-23)</label>
+            <input id="setRaiseStart" type="number" min="0" max="23" value="7" />
+          </div>
+          <div>
+            <label class="field-label" for="setRaiseEnd">Hasta (hora 0-23)</label>
+            <input id="setRaiseEnd" type="number" min="0" max="23" value="22" />
+          </div>
+        </div>
+
+        <button id="btnApplyRaise" class="btn primary" disabled data-needs-ble>
+          Aplicar giro de muñeca al reloj
+        </button>
+      </div>
+
+      <!-- 2. MODO NO MOLESTAR (KEY 0x0E) -->
+      <div class="card">
+        <div class="switch-header">
+          <div>
+            <h2>Modo No Molestar</h2>
+            <p class="sub">Silencia vibración y avisos en horario nocturno (CMD 0x12 · KEY 0x0E).</p>
+          </div>
+          <label class="switch">
+            <input id="setDndEnable" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div>
+            <label class="field-label" for="setDndStart">Desde (hora 0-23)</label>
+            <input id="setDndStart" type="number" min="0" max="23" value="22" />
+          </div>
+          <div>
+            <label class="field-label" for="setDndEnd">Hasta (hora 0-23)</label>
+            <input id="setDndEnd" type="number" min="0" max="23" value="7" />
+          </div>
+        </div>
+
+        <button id="btnApplyDnd" class="btn primary" disabled data-needs-ble>
+          Aplicar No Molestar al reloj
+        </button>
+      </div>
+
+      <!-- 3. RECORDATORIO DE SEDENTARISMO (KEY 0x05) -->
+      <div class="card">
+        <div class="switch-header">
+          <div>
+            <h2>Recordatorio de sedentarismo</h2>
+            <p class="sub">Te avisa si llevas mucho tiempo sin moverte (CMD 0x12 · KEY 0x05).</p>
+          </div>
+          <label class="switch">
+            <input id="setSitEnable" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="grid-3 mt-12">
+          <div>
+            <label class="field-label" for="setSitInterval">Cada (min)</label>
+            <select id="setSitInterval">
+              <option value="2">30 min</option>
+              <option value="3">45 min</option>
+              <option value="4" selected>60 min</option>
+              <option value="6">90 min</option>
+              <option value="8">120 min</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="setSitStart">Inicio (h)</label>
+            <input id="setSitStart" type="number" min="0" max="23" value="8" />
+          </div>
+          <div>
+            <label class="field-label" for="setSitEnd">Fin (h)</label>
+            <input id="setSitEnd" type="number" min="0" max="23" value="20" />
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="setSitNoonBreak" type="checkbox" checked />
+          <span>Pausa de almuerzo (no molestar entre 12:00 y 14:00)</span>
+        </label>
+
+        <button id="btnApplySit" class="btn primary mt-12" disabled data-needs-ble>
+          Aplicar sedentarismo al reloj
+        </button>
+      </div>
+
+      <!-- 4. FORMATO DE HORA (12H/24H) Y META DE PASOS (KEY 0x11 y 0x03) -->
+      <div class="card">
+        <h2>Formato de hora y meta diaria</h2>
+
+        <label class="field-label" for="setTimeFormat">Formato del reloj (CMD 0x12 · KEY 0x11)</label>
+        <div class="inline-search">
+          <select id="setTimeFormat">
+            <option value="0">Formato 24 horas (ej: 19:30)</option>
+            <option value="1">Formato 12 horas (ej: 07:30 PM)</option>
+          </select>
+          <button id="btnApplyTimeFormat" class="btn secondary btn-auto" disabled data-needs-ble>
+            Aplicar
+          </button>
+        </div>
+
+        <hr class="divider" />
+
+        <label class="field-label" for="setStepGoal">Meta diaria de pasos (CMD 0x12 · KEY 0x03)</label>
+        <div class="inline-search">
+          <input id="setStepGoal" type="number" min="500" max="50000" step="500" value="5000" />
+          <button id="btnApplyStepGoal" class="btn secondary btn-auto" disabled data-needs-ble>
+            Guardar
+          </button>
+        </div>
+
+        <hr class="divider" />
+        <button id="btnApplyAllSettings" class="btn primary" disabled data-needs-ble>
+          ⚡ Enviar todos los ajustes juntos al reloj
+        </button>
+      </div>
+    </section>
+
+    <!-- =====================================================
+         PESTAÑA 3: ALARMAS NATIVAS (OFFLINE) + TEMPORIZADOR
+         ===================================================== -->
+    <section id="tab-alarms" class="tab-panel">
+
+      <!-- ALARMAS NATIVAS EN MEMORIA DEL RELOJ (KEY 0x02) -->
+      <div class="card">
+        <div class="card-header-row">
+          <h2>Alarmas nativas (Offline)</h2>
+          <span class="hint-pill">Máx. 8</span>
+        </div>
+        <p class="sub">
+          Se graban dentro del chip del reloj (CMD 0x12 · KEY 0x02). Suenan aunque apagues tu PC o celular.
+        </p>
+
+        <div id="nativeAlarmList" class="item-list mt-12"></div>
+
+        <button id="btnSyncAlarms" class="btn primary mt-12" disabled data-needs-ble>
+          💾 Guardar alarmas activas en el reloj
+        </button>
+
+        <hr class="divider" />
+        <h3>Nueva alarma nativa</h3>
+
+        <div class="grid-2">
+          <div>
+            <label class="field-label" for="alarmTime">Hora</label>
+            <input id="alarmTime" type="time" value="07:00" />
+          </div>
+          <div>
+            <label class="field-label" for="alarmLabel">Etiqueta (solo en web)</label>
+            <input id="alarmLabel" type="text" maxlength="24" placeholder="Ej: Despertar" />
+          </div>
+        </div>
+
+        <label class="field-label">Días de repetición (vacío = una sola vez)</label>
+        <div id="alarmDaysPicker" class="days-row">
+          <button type="button" class="day-chip" data-bit="1">L</button>
+          <button type="button" class="day-chip" data-bit="2">M</button>
+          <button type="button" class="day-chip" data-bit="4">X</button>
+          <button type="button" class="day-chip" data-bit="8">J</button>
+          <button type="button" class="day-chip" data-bit="16">V</button>
+          <button type="button" class="day-chip" data-bit="32">S</button>
+          <button type="button" class="day-chip" data-bit="64">D</button>
+        </div>
+
+        <button id="btnAddNativeAlarm" class="btn secondary mt-12">+ Agregar a la lista</button>
+      </div>
+
+      <!-- TEMPORIZADOR DE MUÑECA (POMODORO) -->
+      <div class="card">
+        <h2>Temporizador Pomodoro</h2>
+        <p class="sub">Cuenta regresiva con aviso en tu muñeca al iniciar, a la mitad y al terminar.</p>
+
+        <div class="timer-box">
+          <div id="timerStateBadge" class="timer-state">Listo</div>
+          <div id="timerDisplay" class="timer-display">00:10</div>
+          <div class="progress-track">
+            <div id="timerProgress" class="progress-fill" style="width: 100%;"></div>
+          </div>
+        </div>
+
+        <div class="preset-row">
+          <button class="chip" data-mins="0" data-secs="10">10 seg</button>
+          <button class="chip" data-mins="5" data-secs="0">5 min</button>
+          <button class="chip" data-mins="25" data-secs="0">25 min</button>
+          <button class="chip" data-mins="45" data-secs="0">45 min</button>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div>
+            <label class="field-label" for="customMins">Minutos</label>
+            <input id="customMins" type="number" min="0" max="180" value="0" />
+          </div>
+          <div>
+            <label class="field-label" for="customSecs">Segundos</label>
+            <input id="customSecs" type="number" min="0" max="59" value="10" />
+          </div>
+        </div>
+
+        <label class="field-label" for="timerMsg">Mensaje al terminar</label>
+        <input id="timerMsg" type="text" maxlength="40" value="Tiempo terminado! Toma una pausa" />
+
+        <label class="checkbox-row">
+          <input id="chkHalfway" type="checkbox" />
+          <span>Avisar en el reloj al llegar a la mitad</span>
+        </label>
+
+        <div class="grid-3 mt-12">
+          <button id="btnStartTimer" class="btn primary">▶ Iniciar</button>
+          <button id="btnPauseTimer" class="btn secondary" disabled>⏸ Pausar</button>
+          <button id="btnStopTimer" class="btn danger" disabled>⏹ Reiniciar</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- =====================================================
+         PESTAÑA 4: ATAJOS GUARDADOS Y RECORDATORIOS WEB
+         ===================================================== -->
+    <section id="tab-shortcuts" class="tab-panel">
+      <div class="card">
+        <h2>Botones rápidos (guardados)</h2>
+        <p class="sub">Envía mensajes frecuentes al reloj con un solo toque.</p>
+
+        <div id="quickList" class="item-list mt-12"></div>
+
+        <hr class="divider" />
+        <h3>Crear nuevo botón rápido</h3>
+        <div class="grid-2">
+          <input id="newQuickTitle" type="text" maxlength="20" placeholder="Nombre (ej: Agua)" />
+          <select id="newQuickIcon">
+            <option value="1">Ícono SMS</option>
+            <option value="6">Ícono WhatsApp</option>
+            <option value="0">Ícono Llamada</option>
+          </select>
+        </div>
+        <input id="newQuickText" type="text" maxlength="50" placeholder="Texto en el reloj (ej: Toma un vaso de agua)" />
+        <button id="btnAddQuick" class="btn secondary">+ Guardar botón rápido</button>
+      </div>
+
+      <div class="card">
+        <h2>Recordatorios web por hora</h2>
+        <p class="sub">A diferencia de las alarmas nativas, estos muestran texto personalizado (requieren esta pestaña abierta).</p>
+
+        <div class="grid-2 mt-12">
+          <div>
+            <label class="field-label" for="remTime">Hora (24h)</label>
+            <input id="remTime" type="time" />
+          </div>
+          <div>
+            <label class="field-label" for="remMsg">Aviso</label>
+            <input id="remMsg" type="text" maxlength="40" placeholder="Ej: Reunion diaria" />
+          </div>
+        </div>
+        <button id="btnAddRem" class="btn primary">+ Programar recordatorio</button>
+
+        <div id="remList" class="item-list mt-12"></div>
+      </div>
+    </section>
+
+    <!-- =====================================================
+         PESTAÑA 5: LABORATORIO, DIAGNÓSTICO 0x180A Y CONSOLA BLE
+         ===================================================== -->
+    <section id="tab-lab" class="tab-panel">
+
+      <!-- FICHA TÉCNICA LEÍDA DE 0x180A -->
+      <div class="card">
+        <h2>Información del chip (0x180A)</h2>
+        <div class="info-grid">
+          <div class="info-row"><span>Fabricante (0x2A29)</span><strong id="infoManuf">--</strong></div>
+          <div class="info-row"><span>Firmware (0x2A26)</span><strong id="infoFw">--</strong></div>
+          <div class="info-row"><span>Hardware (0x2A27)</span><strong id="infoHw">--</strong></div>
+          <div class="info-row"><span>Modelo (0x2A24)</span><strong id="infoModel">--</strong></div>
+        </div>
+      </div>
+
+      <!-- INSPECTOR DEL PAQUETE 0x15 Y MODO CÁMARA -->
+      <div class="card">
+        <h2>Botón remoto e inspector 0x15</h2>
+        <div class="grid-2">
+          <button id="btnCamOn" class="btn secondary" disabled data-needs-ble>📷 Modo cámara ON</button>
+          <button id="btnCamOff" class="btn secondary" disabled data-needs-ble>✖ Modo cámara OFF</button>
+        </div>
+        <div class="grid-2 mt-10">
+          <button id="btnPerms" class="btn secondary" disabled data-needs-ble>🔓 Reactivar permisos</button>
+          <button id="btnBattery" class="btn secondary" disabled data-needs-ble>🔋 Leer batería</button>
+        </div>
+        <div class="remote-counter mt-12">
+          Paquetes recibidos: <strong id="rxCounter">0</strong> · Último ACK: <strong id="lastAck">--</strong>
+        </div>
+      </div>
+
+      <!-- CONSOLA HEXADECIMAL -->
+      <div class="card">
+        <h2>Consola hexadecimal (BLE)</h2>
+        <label class="field-label" for="hexInput">Comando manual (Hex)</label>
+        <input id="hexInput" type="text" placeholder="Ej: CD000612010B000101" value="CD000612010B000101" />
+
+        <div class="grid-2">
+          <button id="btnSendHex" class="btn primary" disabled data-needs-ble>Enviar bytes</button>
+          <button id="btnClearLog" class="btn secondary">Limpiar consola</button>
+        </div>
+
+        <div id="log" class="console-log mt-12">Esperando conexión...
+</div>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- Aviso flotante (Toast) -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Conectamos el archivo de lógica de la versión 2 -->
+  <script src="app-v2.js"></script>
+</body>
+</html>
