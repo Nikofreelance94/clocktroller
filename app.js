@@ -1422,6 +1422,8 @@ const wfSaturationVal = document.getElementById('wfSaturationVal');
 const wfVignette = document.getElementById('wfVignette');
 const wfVignetteVal = document.getElementById('wfVignetteVal');
 
+const wfFontStyle = document.getElementById('wfFontStyle');
+const wfDayLang = document.getElementById('wfDayLang');
 const wfDigitColor = document.getElementById('wfDigitColor');
 const wfFontByteOrder = document.getElementById('wfFontByteOrder');
 const wfPosByteSlot = document.getElementById('wfPosByteSlot');
@@ -1474,6 +1476,8 @@ const wfState = {
   saturation: 100,
   vignette: 20,
   clockPos: 'top',    // 'top' | 'bottom' | 'left' | 'right'
+  fontStyle: 'modern', // 'original' | 'modern' | 'rounded' | 'minimal' | 'retro'
+  dayLang: 'es',       // 'es' | 'en'
   digitColor: '#ffffff',
   showPreviewClock: true,
   packedBytes: null,
@@ -1660,50 +1664,76 @@ function drawGraphicComposition(ctx, w, h) {
   ctx.globalAlpha = 1;
 }
 
+// Dibuja la vista previa usando los MISMOS glifos 1-bit 'Xc' que recibirá el reloj (layout real LY735)
 function drawPreviewClockOverlay(ctx, w, h) {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
-  const timeStr = `${hh}:${mm}`;
-  const days = ['DOM', 'LUN', 'MAR', 'MIE', 'JUE', 'VIE', 'SAB'];
-  const dateStr = `${days[now.getDay()]} ${String(now.getDate()).padStart(2, '0')}`;
+  const mo = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  // Orden confirmado en tu captura: 0=MON..5=SAT, 6=SUN
+  const dayIdx = (now.getDay() + 6) % 7;
 
-  ctx.save();
-  ctx.fillStyle = wfState.digitColor;
-  ctx.shadowColor = 'rgba(0,0,0,0.65)';
-  ctx.shadowBlur = 8;
+  const glyphSet = generate28GlyphBitmaps();
 
-  const fontSize = Math.round(w * 0.22);
-  const subSize = Math.round(w * 0.075);
+  // Dibuja un glifo 1-bit (w x h) en (x, y) con el color seleccionado
+  const blitGlyph = (g, x, y) => {
+    const rb = Math.ceil(g.w / 8);
+    ctx.fillStyle = wfState.digitColor;
+    for (let row = 0; row < g.h; row++) {
+      for (let col = 0; col < g.w; col++) {
+        const byteVal = g.bits[row * rb + (col >> 3)];
+        if (byteVal & (0x80 >> (col & 7))) {
+          ctx.fillRect(Math.round(x + col), Math.round(y + row), 1, 1);
+        }
+      }
+    }
+  };
 
-  if (wfState.clockPos === 'top') {
-    ctx.textAlign = 'center';
-    ctx.font = `800 ${fontSize}px system-ui, sans-serif`;
-    ctx.fillText(timeStr, w / 2, h * 0.24);
-    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
-    ctx.fillText(dateStr, w / 2, h * 0.34);
-  } else if (wfState.clockPos === 'bottom') {
-    ctx.textAlign = 'center';
-    ctx.font = `800 ${fontSize}px system-ui, sans-serif`;
-    ctx.fillText(timeStr, w / 2, h * 0.80);
-    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
-    ctx.fillText(dateStr, w / 2, h * 0.90);
+  // Posiciones aproximadas en pantalla 240x296 basadas en tu reloj físico:
+  // Bloque fecha (SUN / MM — DD): ancho ~36px, alto ~60px
+  // Bloque hora apilada (HH sobre MM): ancho ~64px, alto ~106px
+  const padX = Math.round(w * 0.08);
+  const topY = Math.round(h * 0.08);
+  const botDateY = Math.round(h - 74);
+  const botTimeY = Math.round(h - 120);
+
+  let dateX = padX;
+  let dateY = topY;
+  let timeX = w - padX - 64;
+  let timeY = topY;
+
+  if (wfState.clockPos === 'bottom') {
+    dateX = padX;
+    dateY = botDateY;
+    timeX = w - padX - 64;
+    timeY = botTimeY;
   } else if (wfState.clockPos === 'left') {
-    ctx.textAlign = 'left';
-    ctx.font = `800 ${Math.round(fontSize * 0.92)}px system-ui, sans-serif`;
-    ctx.fillText(hh, w * 0.10, h * 0.44);
-    ctx.fillText(mm, w * 0.10, h * 0.64);
-    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
-    ctx.fillText(dateStr, w * 0.10, h * 0.74);
+    timeX = padX;
+    timeY = topY;
+    dateX = w - padX - 38;
+    dateY = topY;
   } else if (wfState.clockPos === 'right') {
-    ctx.textAlign = 'right';
-    ctx.font = `800 ${Math.round(fontSize * 0.92)}px system-ui, sans-serif`;
-    ctx.fillText(hh, w * 0.90, h * 0.44);
-    ctx.fillText(mm, w * 0.90, h * 0.64);
-    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
-    ctx.fillText(dateStr, w * 0.90, h * 0.74);
+    timeX = w - padX - 64;
+    timeY = botTimeY;
+    dateX = padX;
+    dateY = topY;
   }
 
+  ctx.save();
+  // Día de la semana (G21..G27) + separador (G10) + mes/día (G00..G09)
+  blitGlyph(glyphSet[21 + dayIdx], dateX, dateY);
+  blitGlyph(glyphSet[10], dateX, dateY + 17);
+  blitGlyph(glyphSet[parseInt(mo[0], 10)], dateX + 4, dateY + 23);
+  blitGlyph(glyphSet[parseInt(mo[1], 10)], dateX + 18, dateY + 23);
+  blitGlyph(glyphSet[parseInt(dd[0], 10)], dateX + 4, dateY + 45);
+  blitGlyph(glyphSet[parseInt(dd[1], 10)], dateX + 18, dateY + 45);
+
+  // Hora apilada: HH arriba, MM abajo (G11..G20)
+  blitGlyph(glyphSet[11 + parseInt(hh[0], 10)], timeX, timeY);
+  blitGlyph(glyphSet[11 + parseInt(hh[1], 10)], timeX + 34, timeY);
+  blitGlyph(glyphSet[11 + parseInt(mm[0], 10)], timeX, timeY + 56);
+  blitGlyph(glyphSet[11 + parseInt(mm[1], 10)], timeX + 34, timeY + 56);
   ctx.restore();
 }
 
@@ -1789,7 +1819,7 @@ function hexColorToRgb(hex) {
 function buildWatchfaceStartPayload() {
   const posIndexMap = { top: 0, bottom: 1, left: 2, right: 3 };
   const idx = posIndexMap[wfState.clockPos] ?? 0;
-  const slotMode = wfPosByteSlot ? wfPosByteSlot.value : 'b0_1to4';
+  const slotMode = wfPosByteSlot ? wfPosByteSlot.value : 'b1_0to3';
   const { r, g, b } = hexColorToRgb(wfState.digitColor);
 
   let b0 = 0x01;
@@ -1811,27 +1841,165 @@ function buildWatchfaceStartPayload() {
   return [b0, b1, r & 0xFF, g & 0xFF, b & 0xFF, 0x00];
 }
 
-// Construye los 3,257 bytes de fuentes 'Xc' pintando todos los glifos con el color elegido
-function buildColoredFontGlyphs(hexColor) {
+// Extrae los 28 glifos originales de tu captura LY735 (como base o respaldo)
+let cachedOriginalGlyphs = null;
+function getOriginal28Glyphs() {
+  if (cachedOriginalGlyphs) return cachedOriginalGlyphs;
   const bytes = decodeBase64ToBytes(LY735_FONT_GLYPHS_B64);
+  const list = [];
+  let off = 0;
+  while (off + 14 <= bytes.length && bytes[off] === 0x58 && bytes[off + 1] === 0x63) {
+    const w = bytes[off + 2] | (bytes[off + 3] << 8);
+    const h = bytes[off + 4] | (bytes[off + 5] << 8);
+    const hdrLen = bytes[off + 8] | (bytes[off + 9] << 8);
+    const rowBytes = Math.ceil(w / 8);
+    const dataLen = rowBytes * h;
+    list.push({
+      w,
+      h,
+      bits: bytes.slice(off + hdrLen, off + hdrLen + dataLen)
+    });
+    off += hdrLen + dataLen;
+  }
+  cachedOriginalGlyphs = list;
+  return list;
+}
+
+// Rasteriza cualquier texto en un mapa de bits 1-bit exacto (w x h) compatible con 'Xc'
+function rasterizeTextTo1Bit(text, w, h, fontCss, threshold = 115) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const gctx = c.getContext('2d', { willReadFrequently: true });
+  gctx.clearRect(0, 0, w, h);
+  gctx.fillStyle = '#ffffff';
+  gctx.font = fontCss;
+  gctx.textAlign = 'center';
+  gctx.textBaseline = 'middle';
+  // Ajuste vertical fino para centrar ópticamente dígitos y mayúsculas
+  gctx.fillText(text, w / 2, h / 2 + 1, w - 1);
+
+  const img = gctx.getImageData(0, 0, w, h).data;
+  const rowBytes = Math.ceil(w / 8);
+  const bits = new Uint8Array(rowBytes * h);
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const alpha = img[(y * w + x) * 4 + 3];
+      if (alpha >= threshold) {
+        bits[y * rowBytes + (x >> 3)] |= (0x80 >> (x & 7));
+      }
+    }
+  }
+  return { w, h, bits };
+}
+
+// Genera los 28 glifos 1-bit según la tipografía y el idioma seleccionados
+function generate28GlyphBitmaps() {
+  const style = wfState.fontStyle || 'modern';
+  const lang = wfState.dayLang || 'es';
+  const orig = getOriginal28Glyphs();
+
+  if (style === 'original' && lang === 'en') {
+    return orig;
+  }
+
+  const fontPresets = {
+    modern: {
+      small: '700 17px "Segoe UI", system-ui, sans-serif',
+      big:   '800 44px "Segoe UI", system-ui, sans-serif',
+      day:   '800 12px "Segoe UI", system-ui, sans-serif',
+      thresh: 115
+    },
+    rounded: {
+      small: '700 17px "Arial Rounded MT Bold", "Trebuchet MS", system-ui, sans-serif',
+      big:   '800 43px "Arial Rounded MT Bold", "Trebuchet MS", system-ui, sans-serif',
+      day:   '800 12px "Trebuchet MS", system-ui, sans-serif',
+      thresh: 105
+    },
+    minimal: {
+      small: '300 17px "Segoe UI Light", "Helvetica Neue", system-ui, sans-serif',
+      big:   '300 46px "Segoe UI Light", "Helvetica Neue", system-ui, sans-serif',
+      day:   '600 11px "Segoe UI", system-ui, sans-serif',
+      thresh: 85
+    },
+    retro: {
+      small: '700 16px "Courier New", ui-monospace, monospace',
+      big:   '800 42px "Courier New", ui-monospace, monospace',
+      day:   '700 12px "Courier New", ui-monospace, monospace',
+      thresh: 110
+    }
+  };
+
+  const preset = fontPresets[style] || fontPresets.modern;
+  const daysLabels = lang === 'es'
+    ? ['LUN', 'MAR', 'MIE', 'JUE', 'VIE', 'SAB', 'DOM']
+    : ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+
+  const out = [];
+
+  // 1) G00..G09: Dígitos pequeños de fecha (12x20)
+  for (let d = 0; d <= 9; d++) {
+    out.push(style === 'original'
+      ? orig[d]
+      : rasterizeTextTo1Bit(String(d), 12, 20, preset.small, preset.thresh));
+  }
+
+  // 2) G10: Barra horizontal separadora (36x2)
+  out.push(orig[10]);
+
+  // 3) G11..G20: Dígitos grandes de hora (30x50)
+  for (let d = 0; d <= 9; d++) {
+    out.push(style === 'original'
+      ? orig[11 + d]
+      : rasterizeTextTo1Bit(String(d), 30, 50, preset.big, preset.thresh));
+  }
+
+  // 4) G21..G27: Días de la semana (36x13)
+  for (let i = 0; i < 7; i++) {
+    out.push(style === 'original' && lang === 'en'
+      ? orig[21 + i]
+      : rasterizeTextTo1Bit(daysLabels[i], 36, 13, preset.day, preset.thresh));
+  }
+
+  return out;
+}
+
+// Empaqueta los 28 glifos 'Xc' en exactamente 3,257 bytes con el color elegido
+function buildColoredFontGlyphs(hexColor) {
+  const glyphs = generate28GlyphBitmaps();
   const { r, g, b } = hexColorToRgb(hexColor);
   const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
   const hi = (rgb565 >> 8) & 0xFF;
   const lo = rgb565 & 0xFF;
   const fontLittleEndian = !wfFontByteOrder || wfFontByteOrder.value === 'le';
 
+  const fg0 = fontLittleEndian ? lo : hi;
+  const fg1 = fontLittleEndian ? hi : lo;
+
+  const out = new Uint8Array(3257);
   let off = 0;
-  while (off + 14 <= bytes.length && bytes[off] === 0x58 && bytes[off + 1] === 0x63) {
-    const w = bytes[off + 2] | (bytes[off + 3] << 8);
-    const h = bytes[off + 4] | (bytes[off + 5] << 8);
-    const hdrLen = bytes[off + 8] | (bytes[off + 9] << 8);
-    // La cabecera Xc almacena todos sus campos uint16 (w, h, mode, hdrLen) en Little-Endian
-    bytes[off + 10] = fontLittleEndian ? lo : hi;
-    bytes[off + 11] = fontLittleEndian ? hi : lo;
-    const rowBytes = Math.ceil(w / 8);
-    off += hdrLen + rowBytes * h;
+  for (let i = 0; i < glyphs.length; i++) {
+    const gl = glyphs[i];
+    // Cabecera de 14 bytes: 'Xc' + w(LE) + h(LE) + mode(2) + hdrLen(14) + fg(2B) + bg(00 00)
+    out[off]     = 0x58; // 'X'
+    out[off + 1] = 0x63; // 'c'
+    out[off + 2] = gl.w & 0xFF;
+    out[off + 3] = (gl.w >> 8) & 0xFF;
+    out[off + 4] = gl.h & 0xFF;
+    out[off + 5] = (gl.h >> 8) & 0xFF;
+    out[off + 6] = 0x02;
+    out[off + 7] = 0x00;
+    out[off + 8] = 0x0E;
+    out[off + 9] = 0x00;
+    out[off + 10] = fg0;
+    out[off + 11] = fg1;
+    out[off + 12] = 0x00;
+    out[off + 13] = 0x00;
+    out.set(gl.bits, off + 14);
+    off += 14 + gl.bits.length;
   }
-  return bytes;
+  return out;
 }
 
 // Convierte el fondo limpio (sin hora superpuesta) al binario completo LY735 (Fuentes Xc + Cabecera 10B + RGB565)
@@ -2334,6 +2502,16 @@ document.querySelectorAll('.pos-chip').forEach(chip => {
     chip.classList.add('active');
     renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
   });
+});
+
+wfFontStyle.addEventListener('change', () => {
+  wfState.fontStyle = wfFontStyle.value;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+wfDayLang.addEventListener('change', () => {
+  wfState.dayLang = wfDayLang.value;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
 });
 
 wfDigitColor.addEventListener('input', () => {
