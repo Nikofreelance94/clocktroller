@@ -213,12 +213,32 @@
         </div>
       </div>
 
-      <!-- Tarjeta 2: Posición y color de la hora -->
+      <!-- Tarjeta 2: Tipografía real, posición y color de la hora -->
       <div class="card">
-        <h2>Posición y color de la hora</h2>
+        <h2>Tipografía, posición y color de la hora</h2>
         <p class="sub">
-          El reloj dibuja los dígitos en vivo encima de tu fondo; aquí defines su ubicación y color para el comando BLE.
+          El reloj dibuja los 28 mapas de bits <code>Xc</code> que subimos aquí: puedes cambiar la tipografía real e incluso el idioma de los días.
         </p>
+
+        <div class="grid-2 mt-10">
+          <div>
+            <label class="field-label" for="wfFontStyle">Tipografía real (Xc)</label>
+            <select id="wfFontStyle">
+              <option value="original">Original LY735 (Bloque)</option>
+              <option value="modern" selected>Moderna Sans (Limpia)</option>
+              <option value="rounded">Redondeada (Soft)</option>
+              <option value="minimal">Fina / Minimal (Light)</option>
+              <option value="retro">Retro Mono / Pixel</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wfDayLang">Días de la semana</label>
+            <select id="wfDayLang">
+              <option value="es" selected>Español (LUN–DOM)</option>
+              <option value="en">Inglés (MON–SUN)</option>
+            </select>
+          </div>
+        </div>
 
         <label class="field-label mt-10">Ubicación de los dígitos</label>
         <div class="pos-grid">
@@ -254,10 +274,10 @@
           <div>
             <label class="field-label" for="wfPosByteSlot">Byte de posición (0x1F/0x02)</label>
             <select id="wfPosByteSlot">
-              <option value="b0_1to4" selected>Byte 0: 01–04 ([pos, 00])</option>
-              <option value="b0_0to3">Byte 0: 00–03 ([pos, 00])</option>
-              <option value="b1_0to3">Byte 1: 00–03 ([01, pos])</option>
+              <option value="b1_0to3" selected>Byte 1: 00–03 ([01, pos] · Recomendado)</option>
               <option value="b1_1to4">Byte 1: 01–04 ([01, pos])</option>
+              <option value="b0_1to4">Byte 0: 01–04 ([pos, 00])</option>
+              <option value="b0_0to3">Byte 0: 00–03 ([pos, 00])</option>
             </select>
           </div>
         </div>
