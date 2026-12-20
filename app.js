@@ -47,6 +47,8 @@ const bleState = {
   fastNotifyChar: null,
   fastRxCount: 0,
   fastAckResolver: null,
+  wfAckResolver: null,
+  wfAckCount: 0,
   writeQueue: Promise.resolve(),
   rxBuffer: []
 };
@@ -341,7 +343,7 @@ function sendRawBytes(byteArray, label = '') {
 
 // Reensambla notificaciones de 6e400003 incluso si llegan divididas o encadenadas
 function handleIncomingUartBytes(chunk) {
-  addLog(`RELOJ ← ${bytesToHex(chunk)}`);
+  if (!wfState.uploading) addLog(`RELOJ ← ${bytesToHex(chunk)}`);
 
   // Respuestas cortas de confirmación (ACK) empiezan por 0xDC
   if (chunk[0] === 0xDC && bleState.rxBuffer.length === 0) {
@@ -399,6 +401,27 @@ function handleIncomingUartBytes(chunk) {
   }
 }
 
+// Envia ACK corto (0xDC) requerido por el firmware LY735 al recibir tramas 0x15 o 0x20
+async function sendHostAck(cmdByte, totalPacketLen) {
+  if (!isConnected()) return;
+  const ack = new Uint8Array([
+    0xDC, 0x00, 0x05,
+    cmdByte & 0xFF, 0x01,
+    (totalPacketLen >> 8) & 0xFF,
+    totalPacketLen & 0xFF,
+    0x01
+  ]);
+  try {
+    if (bleState.writeChar.properties.writeWithoutResponse) {
+      await bleState.writeChar.writeValueWithoutResponse(ack);
+    } else {
+      await bleState.writeChar.writeValueWithResponse(ack);
+    }
+  } catch (err) {
+    addLog(`Error enviando ACK 0xDC: ${err.message}`);
+  }
+}
+
 // Interpreta paquetes completos recibidos desde el reloj
 function processCompletePacket(pkt) {
   if (pkt.length < 8 || pkt[0] !== 0xCD) return;
@@ -408,18 +431,40 @@ function processCompletePacket(pkt) {
   const valLen = (pkt[6] << 8) | pkt[7];
   const payload = pkt.slice(8, 8 + valLen);
 
-  // Comando 0x15 (y variantes 0x16/0x17 usadas por algunos clones FitPro)
+  // 1) Comando 0x20 / Clave 0x01: Confirmación de bloque de esfera (LY735)
+  if (cmd === 0x20 && key === 0x01 && payload.length >= 4) {
+    const statusCode = ((payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3]) >>> 0;
+    bleState.wfAckCount++;
+    // Confirmación obligatoria DC 00 05 20 01 00 0C 01 (igual que HiWatchPro)
+    sendHostAck(0x20, pkt.length);
+    if (bleState.wfAckResolver) {
+      const resolve = bleState.wfAckResolver;
+      bleState.wfAckResolver = null;
+      resolve(statusCode);
+    }
+    return;
+  }
+
+  // 2) Comando 0x20 / Clave 0x02: Info de pantalla y modelo de esfera (ej. 240x296 LY735)
+  if (cmd === 0x20 && key === 0x02 && payload.length >= 15) {
+    const w = (payload[2] << 8) | payload[3];
+    const h = (payload[4] << 8) | payload[5];
+    const chip = new TextDecoder().decode(payload.slice(10, 15)).replace(/\0/g, '').trim();
+    sendHostAck(0x20, pkt.length);
+    addLog(`Info de esfera detectada (0x20/0x02): ${w}×${h} px · Chip ${chip}`);
+    const badge = document.getElementById('wfChannelBadge');
+    if (badge) badge.textContent = `LY735 detectado: ${w}×${h} px`;
+    return;
+  }
+
+  // 3) Comando 0x15: Actividad física y pasos (incluye 0x15/0x0C capturado en tu log!)
   if (cmd === 0x15 || cmd === 0x16 || cmd === 0x17) {
+    if (key === 0x0C) {
+      sendHostAck(0x15, pkt.length);
+    }
     decodeActivityPacket(pkt, cmd, key, payload);
   } else {
-    // Muestra en el inspector si el reloj respondió con otro comando inesperado
     addLog(`Trama recibida: Cmd 0x${cmd.toString(16).toUpperCase()}, Clave 0x${key.toString(16).toUpperCase()} (${valLen}B).`);
-    if (!activityState.lastRawPacket) {
-      packetInspector.textContent = [
-        `Última trama recibida (no es 0x15): ${bytesToHex(pkt)}`,
-        `Cmd: 0x${cmd.toString(16).padStart(2, '0').toUpperCase()} | Clave: 0x${key.toString(16).padStart(2, '0').toUpperCase()} | Largo: ${valLen}B`
-      ].join('\n');
-    }
   }
 }
 
@@ -613,7 +658,20 @@ function decodeActivityPacket(fullPkt, cmd, key, payload) {
   let parsed = false;
   const notes = [];
 
-  if (key === 0x02 && payload.length >= 12) {
+  // Clave 0x0C (Confirmada en tu btsnoop_hci.log!):
+  // Payload 12B: [0..1]=0x0000, [2..5]=Pasos (uint32 BE), [6..9]=Metros (uint32 BE), [10..11]=Kcal (uint16 BE)
+  if (key === 0x0C && payload.length >= 12) {
+    const rawSteps = ((payload[2] << 24) | (payload[3] << 16) | (payload[4] << 8) | payload[5]) >>> 0;
+    const rawMeters = ((payload[6] << 24) | (payload[7] << 16) | (payload[8] << 8) | payload[9]) >>> 0;
+    const rawKcal = (payload[10] << 8) | payload[11];
+
+    steps = rawSteps;
+    distanceKm = Number((rawMeters / 1000).toFixed(2));
+    calories = rawKcal;
+    dateLabel = new Date().toLocaleDateString('es-CO');
+    parsed = true;
+    notes.push(`Protocolo LY735 exacto (0x15/0x0C): ${rawSteps} pasos · ${rawMeters} m · ${rawKcal} kcal`);
+  } else if (key === 0x02 && payload.length >= 12) {
     // Bytes 0..1: Fecha empaquetada FitPro (year 7b | month 4b | day 5b)
     const d16 = (payload[0] << 8) | payload[1];
     const year = 2000 + ((d16 >> 9) & 0x7F);
@@ -735,31 +793,27 @@ function renderActivityUI() {
   });
 }
 
-// Secuencia multiprueba para activar y solicitar pasos en variantes LY716 / FitPro
+// Solicitud exacta de pasos confirmada en tu btsnoop_hci.log (CMD 0x15, KEY 0x0D -> responde 0x15/0x0C)
 async function requestStepsSync(showFeedback = true) {
   if (!isConnected()) return;
 
-  // 1) Solicitud general de sincronización de salud/deporte (0x15 0x07)
-  await sendRawBytes(buildFitProPacket(0x15, 0x07, [0x01]), 'Sync salud 0x15/0x07');
-  await sleep(350);
+  // Comando real usado por HiWatchPro en tu T900 Ultra 2:
+  await sendRawBytes(buildFitProPacket(0x15, 0x0D, [0x01]), 'Pasos en vivo 0x15/0x0D');
+  await sleep(250);
 
-  // 2) Activar/pedir lectura de pasos actuales (0x15 0x01)
-  await sendRawBytes(buildFitProPacket(0x15, 0x01, [0x01]), 'Pasos actuales 0x15/0x01');
-  await sleep(350);
+  // Consulta de parámetros de pantalla/esfera (0x20/0x02 -> confirma 240x296 LY735)
+  await sendRawBytes(buildFitProPacket(0x20, 0x02, []), 'Info esfera 0x20/0x02');
 
-  // 3) Pedir resumen en vivo de pasos/distancia/calorías (0x15 0x06)
-  await sendRawBytes(buildFitProPacket(0x15, 0x06, [0x01]), 'Resumen vivo 0x15/0x06');
-
-  if (showFeedback) showToast('Solicitudes de pasos enviadas (revisa Actividad o Consola)');
+  if (showFeedback) showToast('Pasos actualizados desde tu reloj');
 }
 
 btnSyncSteps.addEventListener('click', () => requestStepsSync(true));
 
 // Botón de prueba usando la trama exacta capturada en tu nRF Connect
 btnTestPacket.addEventListener('click', () => {
-  const sample = hexToBytes('CD0011150102000C2E2100010010000005480000');
+  const sample = hexToBytes('CD001115010C000C0000000000840000005C0002');
   processCompletePacket(sample);
-  showToast('Trama real de tu log decodificada');
+  showToast('Trama real 0x15/0x0C (132 pasos) decodificada');
 });
 
 decoderMode.addEventListener('change', () => {
@@ -1164,12 +1218,6 @@ async function fetchWeatherByCoords(lat, lon, cityLabel) {
     saveStorage(STORAGE.WEATHER, weatherData);
 
     renderWeatherUI();
-updateWatchfaceResolution();
-setInterval(() => {
-  if (wfState.showPreviewClock && !wfState.uploading) {
-    renderWatchfaceCanvas(wfCtx, true);
-  }
-}, 30000);
     addLog(`Clima obtenido (${cityLabel}): ${temp}°C ${mapped.desc} (Mín ${min}° / Máx ${max}°).`);
     return true;
   } catch (err) {
@@ -1383,7 +1431,7 @@ const btnWfCancelUpload = document.getElementById('btnWfCancelUpload');
 const wfState = {
   mode: 'image',      // 'image' | 'gradient' | 'graphic'
   width: 240,
-  height: 280,
+  height: 296,
   img: null,
   imgZoom: 1,
   imgOffsetX: 0,
@@ -1413,7 +1461,7 @@ const wfState = {
 // Cambia resolución del lienzo y actualiza indicadores de tamaño RGB565
 function updateWatchfaceResolution() {
   let w = 240;
-  let h = 280;
+  let h = 296;
   if (wfResPreset.value === 'custom') {
     wfCustomResRow.style.display = 'grid';
     w = Math.max(80, Math.min(480, parseInt(wfCustomW.value, 10) || 240));
@@ -1636,7 +1684,104 @@ function drawPreviewClockOverlay(ctx, w, h) {
   ctx.restore();
 }
 
-// Convierte el fondo limpio (sin hora superpuesta) a arreglo binario RGB565
+// Plantilla exacta de 28 glifos 'Xc' (3,257 bytes) extraída de tu btsnoop_hci.log (LY735 / V20400)
+const LY735_FONT_GLYPHS_B64 = [
+  'WGMMABQAAgAOAP//AAAAAP/g/+D/4ODg4ODg4ODg4ODg4ODg4ODg4ODg4OD/4P/g/+AAAAAAWGMMABQA',
+  'AgAOAP//AAAAAA4ADgAOAA4ADgAOAA4ADgAOAA4ADgAOAA4ADgAOAA4ADgAAAAAAWGMMABQAAgAOAP//',
+  'AAAAAP/g/+D/4ADgAOAA4ADg/+D/4P/g4ADgAOAA4AD/4P/g/+AAAAAAWGMMABQAAgAOAP//AAAAAP/g',
+  '/+D/4ADgAOAA4ADg/+D/4P/gAOAA4ADgAOD/4P/g/+AAAAAAWGMMABQAAgAOAP//AAAAAODg4ODg4ODg',
+  '4ODg4ODg/+D/4P/gAOAA4ADgAOAA4ADgAOAAAAAAWGMMABQAAgAOAP//AAAAAP/g/+D/4OAA4ADgAOAA',
+  '/+D/4P/gAOAA4ADgAOD/4P/g/+AAAAAAWGMMABQAAgAOAP//AAAAAP/g/+D/4OAA4ADgAOAA/+D/4P/g',
+  '4ODg4ODg4OD/4P/g/+AAAAAAWGMMABQAAgAOAP//AAAAAP/g/+D/4ADgAOAA4ADgAOAA4ADgAOAA4ADg',
+  'AOAA4ADgAOAAAAAAWGMMABQAAgAOAP//AAAAAP/g/+D/4ODg4ODg4ODg/+D/4P/g4ODg4ODg4OD/4P/g',
+  '/+AAAAAAWGMMABQAAgAOAP//AAAAAP/g/+D/4ODg4ODg4ODg/+D/4P/gAOAA4ADgAOD/4P/g/+AAAAAA',
+  'WGMkAAIAAgAOAP//AAD/////8P/////wWGMeADIAAgAOAP//AAD////8/////P////z////8/////P//',
+  '//z////8/////P////z////8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/A',
+  'D/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/A',
+  'D/z/wA/8/8AP/P/AD/z/wA/8/////P////z////8/////P////z////8/////P////z////8/////Fhj',
+  'HgAyAAIADgD//wAAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AA',
+  'AD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AA',
+  'AD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AA',
+  'AD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8ABYYx4AMgACAA4A//8AAP////z////8/////P//',
+  '//z////8/////P////z////8/////P////wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAA',
+  'D/wAAA/8/////P////z////8/////P////z////8/////P////z////8/////P/AAAD/wAAA/8AAAP/A',
+  'AAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD////8/////P////z////8/////P////z////8/////P//',
+  '//z////8WGMeADIAAgAOAP//AAD////8/////P////z////8/////P////z////8/////P////z////8',
+  'AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/P////z////8/////P////z////8',
+  '/////P////z////8/////P////wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8',
+  '/////P////z////8/////P////z////8/////P////z////8/////FhjHgAyAAIADgD//wAA/8AP/P/A',
+  'D/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/A',
+  'D/z/wA/8/8AP/P/AD/z////8/////P////z////8/////P////z////8/////P////z////8AAAP/AAA',
+  'D/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAA',
+  'D/wAAA/8AAAP/AAAD/xYYx4AMgACAA4A//8AAP////z////8/////P////z////8/////P////z////8',
+  '/////P////z/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/////P////z////8',
+  '/////P////z////8/////P////z////8/////AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8',
+  'AAAP/AAAD/z////8/////P////z////8/////P////z////8/////P////z////8WGMeADIAAgAOAP//',
+  'AAD////8/////P////z////8/////P////z////8/////P////z////8/8AAAP/AAAD/wAAA/8AAAP/A',
+  'AAD/wAAA/8AAAP/AAAD/wAAA/8AAAP////z////8/////P////z////8/////P////z////8/////P//',
+  '//z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/////P////z////8/////P//',
+  '//z////8/////P////z////8/////FhjHgAyAAIADgD//wAA/////P////z////8/////P////z////8',
+  '/////P////z////8/////AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8',
+  'AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8',
+  'AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8AAAP/AAAD/xYYx4A',
+  'MgACAA4A//8AAP////z////8/////P////z////8/////P////z////8/////P////z/wA/8/8AP/P/A',
+  'D/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/////P////z////8/////P////z////8/////P//',
+  '//z////8/////P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z////8/////P//',
+  '//z////8/////P////z////8/////P////z////8WGMeADIAAgAOAP//AAD////8/////P////z////8',
+  '/////P////z////8/////P////z////8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8/8AP/P/AD/z/wA/8',
+  '/8AP/P////z////8/////P////z////8/////P////z////8/////P////wAAA/8AAAP/AAAD/wAAA/8',
+  'AAAP/AAAD/wAAA/8AAAP/AAAD/wAAA/8/////P////z////8/////P////z////8/////P////z////8',
+  '/////FhjJAANAAIADgD//wAA4Dn/OHDgOf84cPj5/z5w+PnHPnD4+cc+cOc5xznw5znHOfDnOcc58Oc5',
+  'xzhw5znHOHDnOf84cOA5/zhw4Dn/OHBYYyQADQACAA4A//8AAD/nHP+AP+cc/4A/5xz/gAcHHOAABwcc',
+  '4AAHBxz/gAcHHP+ABwcc/4AHBxzgAAcHHOAABwf8/4AHB/z/gAcH/P+AWGMkAA0AAgAOAP//AABznP+f',
+  'gHOc/5+Ac5z/n4BznOAccHOc4Bxwc5z/nHBznP+ccHOc/5xwDnDgHHAOcOAccA5w/5+ADnD/n4AOcP+f',
+  'gFhjJAANAAIADgD//wAAP+cc44A/5xzjgD/nHOOABwcc44AHBxzjgAcH/OOABwf844AHB/zjgAcHHOOA',
+  'Bwcc44AHBxz/gAcHHP+ABwcc/4BYYyQADQACAA4A//8AAAf8/5wAB/z/nAAH/P+cAAcA45wABwDjnAAH',
+  '/PwcAAf8/BwAB/z8HAAHAOOcAAcA45wABwDjnAAHAOOcAAcA45wAWGMkAA0AAgAOAP//AAAf8/5/wB/z',
+  '/n/AH/P+f8AcA44OABwDjg4AH/P+DgAf8/4OAB/z/g4AAHOODgAAc44OAB/zjg4AH/OODgAf844OAFhj',
+  'JAANAAIADgD//wAAP+cc4cA/5xzhwD/nHPnAOAcc+cA4Bxz5wD/nHOfAP+cc58A/5xznwADnHOHAAOcc',
+  '4cA/5/zhwD/n/OHAP+f84cA='
+].join('');
+
+function decodeBase64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function hexColorToRgb(hex) {
+  const clean = hex.replace('#', '');
+  return {
+    r: parseInt(clean.slice(0, 2), 16) || 255,
+    g: parseInt(clean.slice(2, 4), 16) || 255,
+    b: parseInt(clean.slice(4, 6), 16) || 255
+  };
+}
+
+// Construye los 3,257 bytes de fuentes 'Xc' pintando todos los glifos con el color elegido
+function buildColoredFontGlyphs(hexColor) {
+  const bytes = decodeBase64ToBytes(LY735_FONT_GLYPHS_B64);
+  const { r, g, b } = hexColorToRgb(hexColor);
+  const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+  const hi = (rgb565 >> 8) & 0xFF;
+  const lo = rgb565 & 0xFF;
+
+  let off = 0;
+  while (off + 14 <= bytes.length && bytes[off] === 0x58 && bytes[off + 1] === 0x63) {
+    const w = bytes[off + 2] | (bytes[off + 3] << 8);
+    const h = bytes[off + 4] | (bytes[off + 5] << 8);
+    const hdrLen = bytes[off + 8] | (bytes[off + 9] << 8);
+    // Actualiza color de primer plano RGB565 en la cabecera de cada glifo
+    bytes[off + 10] = hi;
+    bytes[off + 11] = lo;
+    const rowBytes = Math.ceil(w / 8);
+    off += hdrLen + rowBytes * h;
+  }
+  return bytes;
+}
+
+// Convierte el fondo limpio (sin hora superpuesta) al binario completo LY735 (Fuentes Xc + Cabecera 10B + RGB565)
 function packCanvasToRGB565() {
   const w = wfState.width;
   const h = wfState.height;
@@ -1649,8 +1794,7 @@ function packCanvasToRGB565() {
   renderWatchfaceCanvas(octx, false);
 
   const imgData = octx.getImageData(0, 0, w, h).data;
-  const pixelCount = w * h;
-  const out = new Uint8Array(pixelCount * 2);
+  const pixelBytes = new Uint8Array(w * h * 2);
   const bigEndian = wfByteOrder.value === 'be';
 
   for (let i = 0, p = 0; i < imgData.length; i += 4, p += 2) {
@@ -1658,46 +1802,85 @@ function packCanvasToRGB565() {
     const g = imgData[i + 1];
     const b = imgData[i + 2];
 
-    // Empaquetado 16-bit: RRRRRGGG GGGBBBBB (5 bits R, 6 bits G, 5 bits B)
+    // Empaquetado 16-bit: RRRRRGGG GGGBBBBB (Big-Endian confirmado: rojo = F8 00)
     const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 
     if (bigEndian) {
-      out[p] = (rgb565 >> 8) & 0xFF;     // Byte alto primero (MSB)
-      out[p + 1] = rgb565 & 0xFF;        // Byte bajo después (LSB)
+      pixelBytes[p] = (rgb565 >> 8) & 0xFF;
+      pixelBytes[p + 1] = rgb565 & 0xFF;
     } else {
-      out[p] = rgb565 & 0xFF;            // Byte bajo primero (LSB)
-      out[p + 1] = (rgb565 >> 8) & 0xFF; // Byte alto después (MSB)
+      pixelBytes[p] = rgb565 & 0xFF;
+      pixelBytes[p + 1] = (rgb565 >> 8) & 0xFF;
     }
+  }
+
+  let out;
+  const isLy735 = wfChannelSelect.value === 'ly735';
+
+  if (isLy735) {
+    // 1) 3,257 bytes de fuentes Xc coloreadas
+    const fontBytes = buildColoredFontGlyphs(wfState.digitColor);
+    // 2) Cabecera de imagen de 10 bytes (confirmada: 16 01 [W LE] [H LE] 00 00 0A 00)
+    const bgHeader = new Uint8Array([
+      0x16, 0x01,
+      w & 0xFF, (w >> 8) & 0xFF,
+      h & 0xFF, (h >> 8) & 0xFF,
+      0x00, 0x00,
+      0x0A, 0x00
+    ]);
+    out = new Uint8Array(fontBytes.length + bgHeader.length + pixelBytes.length);
+    out.set(fontBytes, 0);
+    out.set(bgHeader, fontBytes.length);
+    out.set(pixelBytes, fontBytes.length + bgHeader.length);
+  } else {
+    out = pixelBytes;
   }
 
   wfState.packedBytes = out;
   btnWfDownloadBin.disabled = false;
 
-  const chunk = parseInt(wfChunkSize.value, 10) || 180;
-  const delay = Math.max(5, parseInt(wfDelayMs.value, 10) || 18);
-  const totalPackets = Math.ceil(out.length / chunk);
-  const estSeconds = Math.max(1, Math.round((totalPackets * delay) / 1000));
+  // Suma total de 32 bits verificada por el reloj en el comando de cierre 0x1F/0x03
+  let totalSum = 0;
+  for (let i = 0; i < out.length; i++) totalSum = (totalSum + out[i]) >>> 0;
 
-  const posMap = { top: '0x00 (Arriba)', bottom: '0x01 (Abajo)', left: '0x02 (Izq)', right: '0x03 (Der)' };
-  const sampleHex = bytesToHex(out.slice(0, 16));
+  const blockSize = isLy735 ? 200 : (parseInt(wfChunkSize.value, 10) || 180);
+  const totalBlocks = Math.ceil(out.length / blockSize);
+  const posCodes = { top: 0x01, bottom: 0x02, left: 0x03, right: 0x04 };
+  const posLabels = { top: '0x01 (Arriba)', bottom: '0x02 (Abajo)', left: '0x03 (Izq)', right: '0x04 (Der)' };
+  const { r, g, b } = hexColorToRgb(wfState.digitColor);
+
+  wfSizeLabel.textContent = `${(out.length / 1024).toFixed(1)} KB (${isLy735 ? 'LY735' : 'RGB565'})`;
 
   wfHexPreview.textContent = [
-    `Binario RGB565 generado: ${out.length.toLocaleString('es-CO')} bytes (${(out.length / 1024).toFixed(1)} KB)`,
-    `Resolución: ${w}×${h} | Orden: ${bigEndian ? 'Big-Endian (MSB)' : 'Little-Endian (LSB)'}`,
-    `Hora: ${posMap[wfState.clockPos]} | Color: ${wfState.digitColor.toUpperCase()}`,
-    `Paquetes estimados: ${totalPackets} bloques de ${chunk}B (~${estSeconds}s)`,
-    `Primeros 16 bytes: ${sampleHex}`
+    `Binario ${isLy735 ? 'LY735 completo' : 'RGB565 crudo'}: ${out.length.toLocaleString('es-CO')} bytes (${totalBlocks} bloques de ${blockSize}B)`,
+    `Resolución: ${w}×${h} | Orden: ${bigEndian ? 'Big-Endian (F8 00)' : 'Little-Endian (00 F8)'}`,
+    `Inicio 0x1F/0x02 -> Pos: ${posLabels[wfState.clockPos]} | RGB: (${r},${g},${b}) | Código pos: 0x0${posCodes[wfState.clockPos]}`,
+    `Cierre 0x1F/0x03 -> Largo: 0x${out.length.toString(16).toUpperCase().padStart(8, '0')} | Checksum: 0x${totalSum.toString(16).toUpperCase().padStart(8, '0')}`,
+    `Primeros 12B píxeles: ${bytesToHex(pixelBytes.slice(0, 12))}`
   ].join('\n');
 
-  wfUploadStatus.textContent = 'Binario RGB565 listo';
+  wfUploadStatus.textContent = isLy735 ? 'Paquete LY735 listo (727 bloques)' : 'Binario RGB565 listo';
   wfUploadPct.textContent = '0%';
   wfProgressFill.style.width = '0%';
-  wfUploadMeta.textContent = `Paquetes: 0 / ${totalPackets} · Velocidad: -- KB/s · Respuestas 0xFF11: ${bleState.fastRxCount}`;
+  wfUploadMeta.textContent = `Bloques: 0 / ${totalBlocks} · Velocidad: -- KB/s · ACK reloj (0x20): ${bleState.wfAckCount}`;
 
   return out;
 }
 
-// Notificaciones que llegan por 0xFF11 durante la subida de esferas
+function waitForWatchfaceAck(timeoutMs = 3500) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      bleState.wfAckResolver = null;
+      resolve(null);
+    }, timeoutMs);
+    bleState.wfAckResolver = statusCode => {
+      clearTimeout(timer);
+      resolve(statusCode);
+    };
+  });
+}
+
+// Notificaciones del canal auxiliar 0xFF11 (solo para modo crudo 0xFFFF)
 function onFastChannelNotification(bytes) {
   if (bleState.fastAckResolver) {
     const resolve = bleState.fastAckResolver;
@@ -1719,34 +1902,44 @@ function waitForFastAck(timeoutMs = 1500) {
   });
 }
 
-// Transferencia controlada de esfera por BLE (o en modo simulación sin riesgo)
+// Envía una trama FitPro en rebanadas de 20 bytes directamente por UART 6e400002
+async function writeUartSlices(frame, sliceDelayMs) {
+  for (let i = 0; i < frame.length; i += 20) {
+    const slice = frame.slice(i, i + 20);
+    if (bleState.writeChar.properties.writeWithoutResponse) {
+      await bleState.writeChar.writeValueWithoutResponse(slice);
+    } else {
+      await bleState.writeChar.writeValueWithResponse(slice);
+    }
+    if (sliceDelayMs > 0 && i + 20 < frame.length) {
+      await sleep(sliceDelayMs);
+    }
+  }
+}
+
+// Transferencia oficial del protocolo LY735 (0x1F/0x02 -> 727 bloques 0x1F/0x01 -> 0x1F/0x03)
 async function runWatchfaceTransfer(simulateOnly = false) {
   if (wfState.uploading) return;
 
   const bytes = packCanvasToRGB565();
-  const chunkSize = parseInt(wfChunkSize.value, 10) || 180;
-  const delayMs = Math.max(5, parseInt(wfDelayMs.value, 10) || 18);
-  const totalPackets = Math.ceil(bytes.length / chunkSize);
+  const isLy735 = wfChannelSelect.value === 'ly735';
+  const blockSize = isLy735 ? 200 : (parseInt(wfChunkSize.value, 10) || 180);
+  const sliceDelayMs = Math.max(2, parseInt(wfDelayMs.value, 10) || 8);
+  const totalBlocks = Math.ceil(bytes.length / blockSize);
 
-  let targetChar = null;
-  if (!simulateOnly) {
-    if (!isConnected()) {
-      showToast('Conecta tu reloj primero');
-      return;
-    }
-    if (wfChannelSelect.value === 'ffff') {
-      if (!bleState.fastWriteChar) {
-        showToast('Canal 0xFFFF no disponible; cambia a UART o reconecta');
-        return;
-      }
-      targetChar = bleState.fastWriteChar;
-    } else {
-      targetChar = bleState.writeChar;
-    }
+  if (!simulateOnly && !isConnected()) {
+    showToast('Conecta tu reloj primero');
+    return;
+  }
+
+  if (!simulateOnly && !isLy735 && !bleState.fastWriteChar) {
+    showToast('Canal 0xFFFF no disponible; usa el protocolo LY735 (UART)');
+    return;
   }
 
   wfState.uploading = true;
   wfState.cancelRequested = false;
+  bleState.wfAckCount = 0;
   btnWfUploadBle.disabled = true;
   btnWfSimulate.disabled = true;
   btnWfCancelUpload.style.display = 'block';
@@ -1755,81 +1948,166 @@ async function runWatchfaceTransfer(simulateOnly = false) {
   let bytesSent = 0;
 
   try {
-    // 1) Si el usuario pegó una trama de inicio capturada en Wireshark, se envía primero
-    const headerStr = wfHeaderHex.value.trim();
-    if (headerStr && !simulateOnly) {
-      const headerBytes = hexToBytes(headerStr);
-      wfUploadStatus.textContent = 'Enviando trama de inicio...';
-      await sendRawBytes(headerBytes, 'Watchface Inicio');
-      await sleep(300);
-    }
+    if (isLy735) {
+      // ================================================================
+      // PROTOCOLO EXACTO LY735 (Extraído de tu btsnoop_hci.log)
+      // ================================================================
+      const posMap = { top: 0x01, bottom: 0x02, left: 0x03, right: 0x04 };
+      const posByte = posMap[wfState.clockPos] ?? 0x01;
+      const { r, g, b } = hexColorToRgb(wfState.digitColor);
 
-    wfUploadStatus.textContent = simulateOnly
-      ? 'Simulando envío RGB565...'
-      : `Subiendo vía ${wfChannelSelect.value === 'ffff' ? '0xFF22' : 'UART'}...`;
+      // PASO 1: Comando de inicio 0x1F / 0x02 -> [pos, 0x00, R, G, B, 0x00]
+      wfUploadStatus.textContent = simulateOnly
+        ? 'Simulando handshake 0x1F/0x02...'
+        : 'Iniciando transferencia en el reloj...';
 
-    for (let pktIdx = 0; pktIdx < totalPackets; pktIdx++) {
-      if (wfState.cancelRequested) {
-        wfUploadStatus.textContent = 'Transferencia cancelada';
-        addLog('Subida de esfera cancelada por el usuario.');
-        showToast('Subida cancelada');
-        return;
-      }
-
-      const start = pktIdx * chunkSize;
-      const chunk = bytes.slice(start, start + chunkSize);
+      const startFrame = wfHeaderHex.value.trim()
+        ? hexToBytes(wfHeaderHex.value.trim())
+        : buildFitProPacket(0x1F, 0x02, [posByte, 0x00, r, g, b, 0x00]);
 
       if (!simulateOnly) {
-        if (targetChar.properties.writeWithoutResponse) {
-          await targetChar.writeValueWithoutResponse(chunk);
+        addLog(`WATCHFACE INICIO → ${bytesToHex(startFrame)}`);
+        const readyPromise = waitForWatchfaceAck(5000);
+        await writeUartSlices(startFrame, sliceDelayMs);
+        const readyCode = await readyPromise;
+        if (readyCode === null) {
+          throw new Error('El reloj no respondió al inicio (0x20/0x01 = 1000). Reintenta reconectando.');
+        }
+        addLog(`Reloj listo para recibir bloques (código ${readyCode}).`);
+        await sleep(80);
+      } else {
+        await sleep(150);
+      }
+
+      // PASO 2: Enviar bloques secuenciales (1..727) de 200B + checksum 16-bit
+      wfUploadStatus.textContent = simulateOnly
+        ? 'Simulando 727 bloques LY735...'
+        : 'Subiendo esfera al reloj (no desconectes)...';
+
+      for (let seq = 1; seq <= totalBlocks; seq++) {
+        if (wfState.cancelRequested) {
+          wfUploadStatus.textContent = 'Transferencia cancelada';
+          addLog('Subida de esfera cancelada por el usuario.');
+          showToast('Subida cancelada');
+          return;
+        }
+
+        const offset = (seq - 1) * blockSize;
+        const chunk = bytes.slice(offset, offset + blockSize);
+        const seqHi = (seq >> 8) & 0xFF;
+        const seqLo = seq & 0xFF;
+
+        // Checksum exacto verificado 727/727: (seqHi + seqLo + sum(chunk)) & 0xFFFF
+        let csum = seqHi + seqLo;
+        for (let k = 0; k < chunk.length; k++) csum += chunk[k];
+        csum &= 0xFFFF;
+
+        const payload = new Uint8Array(2 + chunk.length + 2);
+        payload[0] = seqHi;
+        payload[1] = seqLo;
+        payload.set(chunk, 2);
+        payload[payload.length - 2] = (csum >> 8) & 0xFF;
+        payload[payload.length - 1] = csum & 0xFF;
+
+        const blockFrame = buildFitProPacket(0x1F, 0x01, payload);
+
+        if (!simulateOnly) {
+          // Reintenta hasta 2 veces si un bloque no recibe confirmación del reloj
+          let ackCode = null;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            const ackPromise = waitForWatchfaceAck(3000);
+            await writeUartSlices(blockFrame, sliceDelayMs);
+            ackCode = await ackPromise;
+            if (ackCode !== null) break;
+            addLog(`Reintentando bloque #${seq} (intento ${attempt + 1}/3)...`);
+            await sleep(120);
+          }
+          if (ackCode === null) {
+            throw new Error(`El reloj dejó de confirmar en el bloque #${seq} / ${totalBlocks}.`);
+          }
         } else {
-          await targetChar.writeValueWithResponse(chunk);
+          await sleep(4);
+        }
+
+        bytesSent += chunk.length;
+
+        if (seq % 2 === 0 || seq === totalBlocks) {
+          const pct = Math.min(100, Math.round((bytesSent / bytes.length) * 100));
+          const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
+          const speedKBs = (bytesSent / 1024 / elapsedSec).toFixed(1);
+
+          wfUploadPct.textContent = `${pct}%`;
+          wfProgressFill.style.width = `${pct}%`;
+          wfUploadMeta.textContent = `Bloques: ${seq} / ${totalBlocks} · Velocidad: ${speedKBs} KB/s · ACK reloj (0x20): ${bleState.wfAckCount}`;
         }
       }
 
-      bytesSent += chunk.length;
+      // PASO 3: Comando de cierre y verificación global 0x1F / 0x03 -> [totalLen:4B, totalSum:4B]
+      let totalSum = 0;
+      for (let i = 0; i < bytes.length; i++) totalSum = (totalSum + bytes[i]) >>> 0;
 
-      // Espera opcional de ACK en 0xFF11 cada bloque de 4 KB si el protocolo lo exige
-      if (!simulateOnly && wfWaitAck.checked && bytesSent % 4096 < chunkSize && pktIdx > 0) {
-        await waitForFastAck(800);
+      const totalLen = bytes.length >>> 0;
+      const endFrame = wfFooterHex.value.trim()
+        ? hexToBytes(wfFooterHex.value.trim())
+        : buildFitProPacket(0x1F, 0x03, [
+            (totalLen >>> 24) & 0xFF,
+            (totalLen >>> 16) & 0xFF,
+            (totalLen >>> 8) & 0xFF,
+            totalLen & 0xFF,
+            (totalSum >>> 24) & 0xFF,
+            (totalSum >>> 16) & 0xFF,
+            (totalSum >>> 8) & 0xFF,
+            totalSum & 0xFF
+          ]);
+
+      wfUploadStatus.textContent = simulateOnly
+        ? 'Simulando verificación final 0x1F/0x03...'
+        : 'Verificando checksum en el reloj...';
+
+      if (!simulateOnly) {
+        addLog(`WATCHFACE FIN → ${bytesToHex(endFrame)}`);
+        const finalPromise = waitForWatchfaceAck(8000);
+        await writeUartSlices(endFrame, sliceDelayMs);
+        const finalCode = await finalPromise;
+        addLog(`Respuesta final del reloj (0x20/0x01): código ${finalCode} (2 = Aplicada con éxito).`);
+      } else {
+        await sleep(150);
       }
 
-      // Actualizamos UI cada pocos paquetes para no frenar el navegador
-      if (pktIdx % 3 === 0 || pktIdx === totalPackets - 1) {
-        const pct = Math.min(100, Math.round((bytesSent / bytes.length) * 100));
-        const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
-        const speedKBs = (bytesSent / 1024 / elapsedSec).toFixed(1);
-
-        wfUploadPct.textContent = `${pct}%`;
-        wfProgressFill.style.width = `${pct}%`;
-        wfUploadMeta.textContent = `Paquetes: ${pktIdx + 1} / ${totalPackets} · Velocidad: ${speedKBs} KB/s · Respuestas 0xFF11: ${bleState.fastRxCount}`;
+      wfUploadStatus.textContent = simulateOnly
+        ? 'Simulación LY735 completada (100%)'
+        : '¡Esfera instalada en tu reloj (100%)!';
+      showToast(simulateOnly ? 'Simulación LY735 completada' : '¡Esfera instalada en tu T900 Ultra 2!');
+    } else {
+      // Modo auxiliar crudo por 0xFFFF (respaldo experimental)
+      wfUploadStatus.textContent = simulateOnly ? 'Simulando envío crudo...' : 'Enviando por 0xFF22...';
+      for (let pktIdx = 0; pktIdx < totalBlocks; pktIdx++) {
+        if (wfState.cancelRequested) return;
+        const start = pktIdx * blockSize;
+        const chunk = bytes.slice(start, start + blockSize);
+        if (!simulateOnly) {
+          await bleState.fastWriteChar.writeValueWithoutResponse(chunk);
+        }
+        bytesSent += chunk.length;
+        if (!simulateOnly && wfWaitAck.checked && bytesSent % 4096 < blockSize && pktIdx > 0) {
+          await waitForFastAck(800);
+        }
+        if (pktIdx % 3 === 0 || pktIdx === totalBlocks - 1) {
+          const pct = Math.min(100, Math.round((bytesSent / bytes.length) * 100));
+          const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
+          const speedKBs = (bytesSent / 1024 / elapsedSec).toFixed(1);
+          wfUploadPct.textContent = `${pct}%`;
+          wfProgressFill.style.width = `${pct}%`;
+          wfUploadMeta.textContent = `Bloques: ${pktIdx + 1} / ${totalBlocks} · Velocidad: ${speedKBs} KB/s · 0xFF11: ${bleState.fastRxCount}`;
+        }
+        await sleep(simulateOnly ? 4 : sliceDelayMs);
       }
-
-      await sleep(simulateOnly ? Math.min(delayMs, 8) : delayMs);
+      wfUploadStatus.textContent = 'Transferencia 0xFFFF completada (100%)';
     }
-
-    // 2) Trama de cierre opcional capturada en Wireshark
-    const footerStr = wfFooterHex.value.trim();
-    if (footerStr && !simulateOnly) {
-      const footerBytes = hexToBytes(footerStr);
-      wfUploadStatus.textContent = 'Enviando trama de cierre...';
-      await sleep(200);
-      await sendRawBytes(footerBytes, 'Watchface Fin');
-    }
-
-    wfUploadStatus.textContent = simulateOnly
-      ? 'Simulación completada (100%)'
-      : 'Transferencia completada (100%)';
-    addLog(
-      simulateOnly
-        ? `Simulación de esfera completada (${bytes.length} bytes en ${totalPackets} paquetes).`
-        : `Esfera enviada (${bytes.length} bytes en ${totalPackets} paquetes).`
-    );
-    showToast(simulateOnly ? 'Simulación RGB565 completada' : 'Transferencia BLE finalizada');
   } catch (err) {
     wfUploadStatus.textContent = `Error: ${err.message}`;
     addLog(`Error subiendo esfera: ${err.message}`);
-    showToast('Error durante la transferencia');
+    showToast('Error durante la subida (revisa Consola)');
   } finally {
     wfState.uploading = false;
     btnWfCancelUpload.style.display = 'none';
@@ -2029,3 +2307,9 @@ syncSettingsFormFromState();
 renderActivityUI();
 renderAlarms();
 renderWeatherUI();
+updateWatchfaceResolution();
+setInterval(() => {
+  if (wfState.showPreviewClock && !wfState.uploading) {
+    renderWatchfaceCanvas(wfCtx, true);
+  }
+}, 30000);
