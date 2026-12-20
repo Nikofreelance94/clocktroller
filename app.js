@@ -1,5 +1,5 @@
 // =========================================================================
-// CLOCKTROLLER — Fase 1: Control total del hardware LY716 / FitPro
+// CLOCKTROLLER — Fase 2: Watchface Studio + Control total LY716 / FitPro
 // Archivo principal de lógica (Web Bluetooth + Ajustes + Alarmas + Actividad + Clima)
 // Actualización: Sincronización multiprueba y decodificador ampliado para pasos (0x15)
 // =========================================================================
@@ -11,6 +11,11 @@ const BLE = {
   UART_SERVICE: '6e400001-b5a3-f393-e0a9-e50e24dcca9d',
   UART_WRITE:   '6e400002-b5a3-f393-e0a9-e50e24dcca9d',
   UART_NOTIFY:  '6e400003-b5a3-f393-e0a9-e50e24dcca9d',
+
+  // Servicio de transferencia rápida de esferas (confirmado en tu nRF Connect)
+  FAST_SERVICE: 0xffff,
+  FAST_WRITE:   0xff22, // Write Without Response
+  FAST_NOTIFY:  0xff11, // Notify (confirmaciones de bloque)
 
   BATTERY_SERVICE: 0x180f,
   BATTERY_LEVEL:   0x2a19,
@@ -38,6 +43,10 @@ const bleState = {
   writeChar: null,
   notifyChar: null,
   batteryChar: null,
+  fastWriteChar: null,
+  fastNotifyChar: null,
+  fastRxCount: 0,
+  fastAckResolver: null,
   writeQueue: Promise.resolve(),
   rxBuffer: []
 };
@@ -281,6 +290,10 @@ function updateConnectionUI(connected) {
   if (!connected) {
     hwInfoText.textContent = 'Control directo por Web Bluetooth · Sin conectar';
     updateBatteryUI(null);
+    bleState.fastWriteChar = null;
+    bleState.fastNotifyChar = null;
+    const badge = document.getElementById('wfChannelBadge');
+    if (badge) badge.textContent = 'Canal 0xFFFF: Sin conectar';
   }
 }
 
@@ -458,6 +471,33 @@ async function readDeviceInfoAndBattery(server) {
   } catch {
     addLog('Nota: Servicio de batería 0x180F no disponible.');
   }
+
+  // 3) Canal de alta velocidad para esferas (0xFFFF: 0xFF22 escritura / 0xFF11 respuestas)
+  try {
+    const fastService = await server.getPrimaryService(BLE.FAST_SERVICE);
+    bleState.fastWriteChar = await fastService.getCharacteristic(BLE.FAST_WRITE);
+    bleState.fastNotifyChar = await fastService.getCharacteristic(BLE.FAST_NOTIFY);
+
+    if (bleState.fastNotifyChar.properties.notify) {
+      await bleState.fastNotifyChar.startNotifications();
+      bleState.fastNotifyChar.addEventListener('characteristicvaluechanged', ev => {
+        const bytes = new Uint8Array(ev.target.value.buffer);
+        bleState.fastRxCount++;
+        addLog(`0xFF11 ← ${bytesToHex(bytes)}`);
+        if (typeof onFastChannelNotification === 'function') {
+          onFastChannelNotification(bytes);
+        }
+      });
+    }
+
+    const badge = document.getElementById('wfChannelBadge');
+    if (badge) badge.textContent = 'Canal 0xFFFF: Listo (FF22/FF11)';
+    addLog('Canal rápido 0xFFFF listo (escritura FF22 y respuestas FF11).');
+  } catch {
+    const badge = document.getElementById('wfChannelBadge');
+    if (badge) badge.textContent = 'Canal 0xFFFF: No detectado';
+    addLog('Nota: Canal rápido 0xFFFF no disponible; puedes usar UART como respaldo.');
+  }
 }
 
 btnConnect.addEventListener('click', async () => {
@@ -470,7 +510,7 @@ btnConnect.addEventListener('click', async () => {
     addLog('Buscando reloj Bluetooth...');
     bleState.device = await navigator.bluetooth.requestDevice({
       acceptAllDevices: true,
-      optionalServices: [BLE.UART_SERVICE, BLE.BATTERY_SERVICE, BLE.DEVICE_INFO_SERVICE]
+      optionalServices: [BLE.UART_SERVICE, BLE.FAST_SERVICE, BLE.BATTERY_SERVICE, BLE.DEVICE_INFO_SERVICE]
     });
 
     bleState.device.addEventListener('gattserverdisconnected', () => {
@@ -1124,6 +1164,12 @@ async function fetchWeatherByCoords(lat, lon, cityLabel) {
     saveStorage(STORAGE.WEATHER, weatherData);
 
     renderWeatherUI();
+updateWatchfaceResolution();
+setInterval(() => {
+  if (wfState.showPreviewClock && !wfState.uploading) {
+    renderWatchfaceCanvas(wfCtx, true);
+  }
+}, 30000);
     addLog(`Clima obtenido (${cityLabel}): ${temp}°C ${mapped.desc} (Mín ${min}° / Máx ${max}°).`);
     return true;
   } catch (err) {
@@ -1271,6 +1317,710 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 setInterval(() => {
   clockLive.textContent = new Date().toLocaleTimeString();
 }, 1000);
+
+// -------------------------------------------------------------------------
+// 11B. FASE 2: WATCHFACE STUDIO (CANVAS 2D + RGB565 + TRANSFERENCIA BLE)
+// -------------------------------------------------------------------------
+const wfCanvas = document.getElementById('wfCanvas');
+const wfCtx = wfCanvas.getContext('2d', { willReadFrequently: true });
+const wfResLabel = document.getElementById('wfResLabel');
+const wfSizeLabel = document.getElementById('wfSizeLabel');
+
+const wfImageInput = document.getElementById('wfImageInput');
+const wfFileName = document.getElementById('wfFileName');
+const wfZoom = document.getElementById('wfZoom');
+const wfZoomVal = document.getElementById('wfZoomVal');
+const btnWfCenterImg = document.getElementById('btnWfCenterImg');
+const btnWfClearImg = document.getElementById('btnWfClearImg');
+
+const wfGradColor1 = document.getElementById('wfGradColor1');
+const wfGradColor2 = document.getElementById('wfGradColor2');
+const wfGradAngle = document.getElementById('wfGradAngle');
+const wfGradAngleVal = document.getElementById('wfGradAngleVal');
+
+const wfPatternType = document.getElementById('wfPatternType');
+const wfGraphicBg = document.getElementById('wfGraphicBg');
+const wfGraphicAccent = document.getElementById('wfGraphicAccent');
+const wfPatternDensity = document.getElementById('wfPatternDensity');
+const wfPatternDensityVal = document.getElementById('wfPatternDensityVal');
+
+const wfBrightness = document.getElementById('wfBrightness');
+const wfBrightnessVal = document.getElementById('wfBrightnessVal');
+const wfContrast = document.getElementById('wfContrast');
+const wfContrastVal = document.getElementById('wfContrastVal');
+const wfSaturation = document.getElementById('wfSaturation');
+const wfSaturationVal = document.getElementById('wfSaturationVal');
+const wfVignette = document.getElementById('wfVignette');
+const wfVignetteVal = document.getElementById('wfVignetteVal');
+
+const wfDigitColor = document.getElementById('wfDigitColor');
+const wfShowPreviewClock = document.getElementById('wfShowPreviewClock');
+
+const wfResPreset = document.getElementById('wfResPreset');
+const wfCustomResRow = document.getElementById('wfCustomResRow');
+const wfCustomW = document.getElementById('wfCustomW');
+const wfCustomH = document.getElementById('wfCustomH');
+const wfByteOrder = document.getElementById('wfByteOrder');
+const wfChannelSelect = document.getElementById('wfChannelSelect');
+const wfChunkSize = document.getElementById('wfChunkSize');
+const wfDelayMs = document.getElementById('wfDelayMs');
+const wfHeaderHex = document.getElementById('wfHeaderHex');
+const wfFooterHex = document.getElementById('wfFooterHex');
+const wfWaitAck = document.getElementById('wfWaitAck');
+
+const wfUploadStatus = document.getElementById('wfUploadStatus');
+const wfUploadPct = document.getElementById('wfUploadPct');
+const wfProgressFill = document.getElementById('wfProgressFill');
+const wfUploadMeta = document.getElementById('wfUploadMeta');
+const wfHexPreview = document.getElementById('wfHexPreview');
+
+const btnWfPack = document.getElementById('btnWfPack');
+const btnWfDownloadBin = document.getElementById('btnWfDownloadBin');
+const btnWfUploadBle = document.getElementById('btnWfUploadBle');
+const btnWfSimulate = document.getElementById('btnWfSimulate');
+const btnWfCancelUpload = document.getElementById('btnWfCancelUpload');
+
+const wfState = {
+  mode: 'image',      // 'image' | 'gradient' | 'graphic'
+  width: 240,
+  height: 280,
+  img: null,
+  imgZoom: 1,
+  imgOffsetX: 0,
+  imgOffsetY: 0,
+  dragging: false,
+  dragStartX: 0,
+  dragStartY: 0,
+  gradC1: '#0f172a',
+  gradC2: '#0284c7',
+  gradAngle: 135,
+  patternType: 'rings',
+  graphicBg: '#0b1120',
+  graphicAccent: '#38bdf8',
+  patternDensity: 6,
+  brightness: 100,
+  contrast: 100,
+  saturation: 100,
+  vignette: 20,
+  clockPos: 'top',    // 'top' | 'bottom' | 'left' | 'right'
+  digitColor: '#ffffff',
+  showPreviewClock: true,
+  packedBytes: null,
+  uploading: false,
+  cancelRequested: false
+};
+
+// Cambia resolución del lienzo y actualiza indicadores de tamaño RGB565
+function updateWatchfaceResolution() {
+  let w = 240;
+  let h = 280;
+  if (wfResPreset.value === 'custom') {
+    wfCustomResRow.style.display = 'grid';
+    w = Math.max(80, Math.min(480, parseInt(wfCustomW.value, 10) || 240));
+    h = Math.max(80, Math.min(480, parseInt(wfCustomH.value, 10) || 280));
+  } else {
+    wfCustomResRow.style.display = 'none';
+    const [rw, rh] = wfResPreset.value.split('x').map(n => parseInt(n, 10));
+    w = rw;
+    h = rh;
+  }
+
+  wfState.width = w;
+  wfState.height = h;
+  wfCanvas.width = w;
+  wfCanvas.height = h;
+
+  const totalBytes = w * h * 2; // 2 bytes por píxel en formato RGB565
+  wfResLabel.textContent = `${w} × ${h} px`;
+  wfSizeLabel.textContent = `${(totalBytes / 1024).toFixed(1)} KB (RGB565)`;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+}
+
+// Dibuja el fondo limpio (con filtros) y opcionalmente la hora de vista previa
+function renderWatchfaceCanvas(ctx, drawClockOverlay = true) {
+  const w = wfState.width;
+  const h = wfState.height;
+
+  ctx.save();
+  ctx.clearRect(0, 0, w, h);
+
+  // Aplicamos brillo, contraste y saturación reales del Canvas 2D
+  ctx.filter = `brightness(${wfState.brightness}%) contrast(${wfState.contrast}%) saturate(${wfState.saturation}%)`;
+
+  if (wfState.mode === 'image' && wfState.img) {
+    // Fondo oscuro por si el usuario hace zoom menor al 100%
+    ctx.fillStyle = '#050810';
+    ctx.fillRect(0, 0, w, h);
+
+    const img = wfState.img;
+    // Escalado tipo "cover" + zoom manual
+    const baseScale = Math.max(w / img.width, h / img.height);
+    const drawW = img.width * baseScale * wfState.imgZoom;
+    const drawH = img.height * baseScale * wfState.imgZoom;
+    const drawX = (w - drawW) / 2 + wfState.imgOffsetX;
+    const drawY = (h - drawH) / 2 + wfState.imgOffsetY;
+    ctx.drawImage(img, drawX, drawY, drawW, drawH);
+  } else if (wfState.mode === 'gradient' || (wfState.mode === 'image' && !wfState.img)) {
+    const rad = (wfState.gradAngle * Math.PI) / 180;
+    const cx = w / 2;
+    const cy = h / 2;
+    const r = Math.hypot(w, h) / 2;
+    const x0 = cx - Math.cos(rad) * r;
+    const y0 = cy - Math.sin(rad) * r;
+    const x1 = cx + Math.cos(rad) * r;
+    const y1 = cy + Math.sin(rad) * r;
+
+    const grad = ctx.createLinearGradient(x0, y0, x1, y1);
+    grad.addColorStop(0, wfState.gradC1);
+    grad.addColorStop(1, wfState.gradC2);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Indicación sutil si está en modo imagen sin archivo cargado (solo en vista previa)
+    if (wfState.mode === 'image' && !wfState.img && drawClockOverlay) {
+      ctx.filter = 'none';
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.font = '600 12px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Carga una imagen o elige', w / 2, h * 0.56);
+      ctx.fillText('Degradado / Gráfico', w / 2, h * 0.63);
+    }
+  } else if (wfState.mode === 'graphic') {
+    drawGraphicComposition(ctx, w, h);
+  }
+
+  // Quitamos filtro para dibujar la viñeta suave
+  ctx.filter = 'none';
+
+  if (wfState.vignette > 0) {
+    const vig = ctx.createRadialGradient(
+      w / 2, h / 2, Math.min(w, h) * 0.25,
+      w / 2, h / 2, Math.max(w, h) * 0.78
+    );
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, `rgba(0,0,0,${(wfState.vignette / 100).toFixed(2)})`);
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  // Capa de vista previa de la hora (NUNCA se incluye al empaquetar RGB565)
+  if (drawClockOverlay) {
+    drawPreviewClockOverlay(ctx, w, h);
+  }
+
+  ctx.restore();
+}
+
+function drawGraphicComposition(ctx, w, h) {
+  ctx.fillStyle = wfState.graphicBg;
+  ctx.fillRect(0, 0, w, h);
+
+  const count = wfState.patternDensity;
+  const accent = wfState.graphicAccent;
+  ctx.strokeStyle = accent;
+  ctx.fillStyle = accent;
+
+  if (wfState.patternType === 'rings') {
+    const cx = w / 2;
+    const cy = h * 0.55;
+    const maxR = Math.hypot(w, h) * 0.65;
+    for (let i = 1; i <= count; i++) {
+      ctx.globalAlpha = 0.14 + (i / count) * 0.55;
+      ctx.lineWidth = i % 2 === 0 ? 3 : 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, (maxR / count) * i, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  } else if (wfState.patternType === 'grid') {
+    const step = Math.max(14, Math.round(w / count));
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.35;
+    for (let x = step; x < w; x += step) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+    }
+    for (let y = step; y < h; y += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+    // Destello inferior estilo synthwave
+    ctx.globalAlpha = 0.28;
+    const glow = ctx.createRadialGradient(w / 2, h * 0.75, 10, w / 2, h * 0.75, w * 0.6);
+    glow.addColorStop(0, accent);
+    glow.addColorStop(1, 'transparent');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+  } else if (wfState.patternType === 'waves') {
+    for (let i = 0; i < count; i++) {
+      ctx.globalAlpha = 0.18 + (i / count) * 0.6;
+      ctx.lineWidth = 2.5;
+      const baseY = (h / (count + 1)) * (i + 1);
+      ctx.beginPath();
+      for (let x = 0; x <= w; x += 4) {
+        const y = baseY + Math.sin((x / w) * Math.PI * 2 + i * 0.7) * 16;
+        if (x === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+  } else if (wfState.patternType === 'bauhaus') {
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.arc(w * 0.78, h * 0.28, w * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.25;
+    ctx.fillRect(w * 0.08, h * 0.45, w * 0.52, h * 0.44);
+
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 4;
+    for (let i = 0; i < Math.min(count, 8); i++) {
+      const y = h * 0.52 + i * 14;
+      ctx.beginPath();
+      ctx.moveTo(w * 0.14, y);
+      ctx.lineTo(w * 0.86, y);
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPreviewClockOverlay(ctx, w, h) {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const timeStr = `${hh}:${mm}`;
+  const days = ['DOM', 'LUN', 'MAR', 'MIE', 'JUE', 'VIE', 'SAB'];
+  const dateStr = `${days[now.getDay()]} ${String(now.getDate()).padStart(2, '0')}`;
+
+  ctx.save();
+  ctx.fillStyle = wfState.digitColor;
+  ctx.shadowColor = 'rgba(0,0,0,0.65)';
+  ctx.shadowBlur = 8;
+
+  const fontSize = Math.round(w * 0.22);
+  const subSize = Math.round(w * 0.075);
+
+  if (wfState.clockPos === 'top') {
+    ctx.textAlign = 'center';
+    ctx.font = `800 ${fontSize}px system-ui, sans-serif`;
+    ctx.fillText(timeStr, w / 2, h * 0.24);
+    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
+    ctx.fillText(dateStr, w / 2, h * 0.34);
+  } else if (wfState.clockPos === 'bottom') {
+    ctx.textAlign = 'center';
+    ctx.font = `800 ${fontSize}px system-ui, sans-serif`;
+    ctx.fillText(timeStr, w / 2, h * 0.80);
+    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
+    ctx.fillText(dateStr, w / 2, h * 0.90);
+  } else if (wfState.clockPos === 'left') {
+    ctx.textAlign = 'left';
+    ctx.font = `800 ${Math.round(fontSize * 0.92)}px system-ui, sans-serif`;
+    ctx.fillText(hh, w * 0.10, h * 0.44);
+    ctx.fillText(mm, w * 0.10, h * 0.64);
+    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
+    ctx.fillText(dateStr, w * 0.10, h * 0.74);
+  } else if (wfState.clockPos === 'right') {
+    ctx.textAlign = 'right';
+    ctx.font = `800 ${Math.round(fontSize * 0.92)}px system-ui, sans-serif`;
+    ctx.fillText(hh, w * 0.90, h * 0.44);
+    ctx.fillText(mm, w * 0.90, h * 0.64);
+    ctx.font = `600 ${subSize}px system-ui, sans-serif`;
+    ctx.fillText(dateStr, w * 0.90, h * 0.74);
+  }
+
+  ctx.restore();
+}
+
+// Convierte el fondo limpio (sin hora superpuesta) a arreglo binario RGB565
+function packCanvasToRGB565() {
+  const w = wfState.width;
+  const h = wfState.height;
+  const offscreen = document.createElement('canvas');
+  offscreen.width = w;
+  offscreen.height = h;
+  const octx = offscreen.getContext('2d', { willReadFrequently: true });
+
+  // Dibujamos SIN los dígitos de vista previa para no quemarlos en el fondo
+  renderWatchfaceCanvas(octx, false);
+
+  const imgData = octx.getImageData(0, 0, w, h).data;
+  const pixelCount = w * h;
+  const out = new Uint8Array(pixelCount * 2);
+  const bigEndian = wfByteOrder.value === 'be';
+
+  for (let i = 0, p = 0; i < imgData.length; i += 4, p += 2) {
+    const r = imgData[i];
+    const g = imgData[i + 1];
+    const b = imgData[i + 2];
+
+    // Empaquetado 16-bit: RRRRRGGG GGGBBBBB (5 bits R, 6 bits G, 5 bits B)
+    const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+
+    if (bigEndian) {
+      out[p] = (rgb565 >> 8) & 0xFF;     // Byte alto primero (MSB)
+      out[p + 1] = rgb565 & 0xFF;        // Byte bajo después (LSB)
+    } else {
+      out[p] = rgb565 & 0xFF;            // Byte bajo primero (LSB)
+      out[p + 1] = (rgb565 >> 8) & 0xFF; // Byte alto después (MSB)
+    }
+  }
+
+  wfState.packedBytes = out;
+  btnWfDownloadBin.disabled = false;
+
+  const chunk = parseInt(wfChunkSize.value, 10) || 180;
+  const delay = Math.max(5, parseInt(wfDelayMs.value, 10) || 18);
+  const totalPackets = Math.ceil(out.length / chunk);
+  const estSeconds = Math.max(1, Math.round((totalPackets * delay) / 1000));
+
+  const posMap = { top: '0x00 (Arriba)', bottom: '0x01 (Abajo)', left: '0x02 (Izq)', right: '0x03 (Der)' };
+  const sampleHex = bytesToHex(out.slice(0, 16));
+
+  wfHexPreview.textContent = [
+    `Binario RGB565 generado: ${out.length.toLocaleString('es-CO')} bytes (${(out.length / 1024).toFixed(1)} KB)`,
+    `Resolución: ${w}×${h} | Orden: ${bigEndian ? 'Big-Endian (MSB)' : 'Little-Endian (LSB)'}`,
+    `Hora: ${posMap[wfState.clockPos]} | Color: ${wfState.digitColor.toUpperCase()}`,
+    `Paquetes estimados: ${totalPackets} bloques de ${chunk}B (~${estSeconds}s)`,
+    `Primeros 16 bytes: ${sampleHex}`
+  ].join('\n');
+
+  wfUploadStatus.textContent = 'Binario RGB565 listo';
+  wfUploadPct.textContent = '0%';
+  wfProgressFill.style.width = '0%';
+  wfUploadMeta.textContent = `Paquetes: 0 / ${totalPackets} · Velocidad: -- KB/s · Respuestas 0xFF11: ${bleState.fastRxCount}`;
+
+  return out;
+}
+
+// Notificaciones que llegan por 0xFF11 durante la subida de esferas
+function onFastChannelNotification(bytes) {
+  if (bleState.fastAckResolver) {
+    const resolve = bleState.fastAckResolver;
+    bleState.fastAckResolver = null;
+    resolve(bytes);
+  }
+}
+
+function waitForFastAck(timeoutMs = 1500) {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      bleState.fastAckResolver = null;
+      resolve(null);
+    }, timeoutMs);
+    bleState.fastAckResolver = bytes => {
+      clearTimeout(timer);
+      resolve(bytes);
+    };
+  });
+}
+
+// Transferencia controlada de esfera por BLE (o en modo simulación sin riesgo)
+async function runWatchfaceTransfer(simulateOnly = false) {
+  if (wfState.uploading) return;
+
+  const bytes = packCanvasToRGB565();
+  const chunkSize = parseInt(wfChunkSize.value, 10) || 180;
+  const delayMs = Math.max(5, parseInt(wfDelayMs.value, 10) || 18);
+  const totalPackets = Math.ceil(bytes.length / chunkSize);
+
+  let targetChar = null;
+  if (!simulateOnly) {
+    if (!isConnected()) {
+      showToast('Conecta tu reloj primero');
+      return;
+    }
+    if (wfChannelSelect.value === 'ffff') {
+      if (!bleState.fastWriteChar) {
+        showToast('Canal 0xFFFF no disponible; cambia a UART o reconecta');
+        return;
+      }
+      targetChar = bleState.fastWriteChar;
+    } else {
+      targetChar = bleState.writeChar;
+    }
+  }
+
+  wfState.uploading = true;
+  wfState.cancelRequested = false;
+  btnWfUploadBle.disabled = true;
+  btnWfSimulate.disabled = true;
+  btnWfCancelUpload.style.display = 'block';
+
+  const startTime = performance.now();
+  let bytesSent = 0;
+
+  try {
+    // 1) Si el usuario pegó una trama de inicio capturada en Wireshark, se envía primero
+    const headerStr = wfHeaderHex.value.trim();
+    if (headerStr && !simulateOnly) {
+      const headerBytes = hexToBytes(headerStr);
+      wfUploadStatus.textContent = 'Enviando trama de inicio...';
+      await sendRawBytes(headerBytes, 'Watchface Inicio');
+      await sleep(300);
+    }
+
+    wfUploadStatus.textContent = simulateOnly
+      ? 'Simulando envío RGB565...'
+      : `Subiendo vía ${wfChannelSelect.value === 'ffff' ? '0xFF22' : 'UART'}...`;
+
+    for (let pktIdx = 0; pktIdx < totalPackets; pktIdx++) {
+      if (wfState.cancelRequested) {
+        wfUploadStatus.textContent = 'Transferencia cancelada';
+        addLog('Subida de esfera cancelada por el usuario.');
+        showToast('Subida cancelada');
+        return;
+      }
+
+      const start = pktIdx * chunkSize;
+      const chunk = bytes.slice(start, start + chunkSize);
+
+      if (!simulateOnly) {
+        if (targetChar.properties.writeWithoutResponse) {
+          await targetChar.writeValueWithoutResponse(chunk);
+        } else {
+          await targetChar.writeValueWithResponse(chunk);
+        }
+      }
+
+      bytesSent += chunk.length;
+
+      // Espera opcional de ACK en 0xFF11 cada bloque de 4 KB si el protocolo lo exige
+      if (!simulateOnly && wfWaitAck.checked && bytesSent % 4096 < chunkSize && pktIdx > 0) {
+        await waitForFastAck(800);
+      }
+
+      // Actualizamos UI cada pocos paquetes para no frenar el navegador
+      if (pktIdx % 3 === 0 || pktIdx === totalPackets - 1) {
+        const pct = Math.min(100, Math.round((bytesSent / bytes.length) * 100));
+        const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
+        const speedKBs = (bytesSent / 1024 / elapsedSec).toFixed(1);
+
+        wfUploadPct.textContent = `${pct}%`;
+        wfProgressFill.style.width = `${pct}%`;
+        wfUploadMeta.textContent = `Paquetes: ${pktIdx + 1} / ${totalPackets} · Velocidad: ${speedKBs} KB/s · Respuestas 0xFF11: ${bleState.fastRxCount}`;
+      }
+
+      await sleep(simulateOnly ? Math.min(delayMs, 8) : delayMs);
+    }
+
+    // 2) Trama de cierre opcional capturada en Wireshark
+    const footerStr = wfFooterHex.value.trim();
+    if (footerStr && !simulateOnly) {
+      const footerBytes = hexToBytes(footerStr);
+      wfUploadStatus.textContent = 'Enviando trama de cierre...';
+      await sleep(200);
+      await sendRawBytes(footerBytes, 'Watchface Fin');
+    }
+
+    wfUploadStatus.textContent = simulateOnly
+      ? 'Simulación completada (100%)'
+      : 'Transferencia completada (100%)';
+    addLog(
+      simulateOnly
+        ? `Simulación de esfera completada (${bytes.length} bytes en ${totalPackets} paquetes).`
+        : `Esfera enviada (${bytes.length} bytes en ${totalPackets} paquetes).`
+    );
+    showToast(simulateOnly ? 'Simulación RGB565 completada' : 'Transferencia BLE finalizada');
+  } catch (err) {
+    wfUploadStatus.textContent = `Error: ${err.message}`;
+    addLog(`Error subiendo esfera: ${err.message}`);
+    showToast('Error durante la transferencia');
+  } finally {
+    wfState.uploading = false;
+    btnWfCancelUpload.style.display = 'none';
+    btnWfSimulate.disabled = false;
+    btnWfUploadBle.disabled = !isConnected();
+  }
+}
+
+// --- Eventos de interacción del Editor Visual ---
+document.querySelectorAll('.wf-mode-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    wfState.mode = btn.dataset.wfMode;
+    document.querySelectorAll('.wf-mode-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+
+    document.getElementById('wfPanelImage').classList.toggle('active', wfState.mode === 'image');
+    document.getElementById('wfPanelGradient').classList.toggle('active', wfState.mode === 'gradient');
+    document.getElementById('wfPanelGraphic').classList.toggle('active', wfState.mode === 'graphic');
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+wfImageInput.addEventListener('change', ev => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    const img = new Image();
+    img.onload = () => {
+      wfState.img = img;
+      wfState.imgZoom = 1;
+      wfState.imgOffsetX = 0;
+      wfState.imgOffsetY = 0;
+      wfZoom.value = '100';
+      wfZoomVal.textContent = '100%';
+      wfFileName.textContent = `✅ ${file.name}`;
+      renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+      showToast('Imagen cargada (arrastra sobre el reloj para encuadrar)');
+    };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(file);
+});
+
+// Arrastre directo sobre el lienzo del reloj (Mouse + Touch)
+wfCanvas.addEventListener('pointerdown', ev => {
+  if (wfState.mode !== 'image' || !wfState.img) return;
+  wfState.dragging = true;
+  wfState.dragStartX = ev.clientX - wfState.imgOffsetX;
+  wfState.dragStartY = ev.clientY - wfState.imgOffsetY;
+  wfCanvas.setPointerCapture(ev.pointerId);
+});
+
+wfCanvas.addEventListener('pointermove', ev => {
+  if (!wfState.dragging) return;
+  wfState.imgOffsetX = ev.clientX - wfState.dragStartX;
+  wfState.imgOffsetY = ev.clientY - wfState.dragStartY;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+wfCanvas.addEventListener('pointerup', () => {
+  wfState.dragging = false;
+});
+
+wfZoom.addEventListener('input', () => {
+  wfState.imgZoom = parseInt(wfZoom.value, 10) / 100;
+  wfZoomVal.textContent = `${wfZoom.value}%`;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+btnWfCenterImg.addEventListener('click', () => {
+  wfState.imgZoom = 1;
+  wfState.imgOffsetX = 0;
+  wfState.imgOffsetY = 0;
+  wfZoom.value = '100';
+  wfZoomVal.textContent = '100%';
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+btnWfClearImg.addEventListener('click', () => {
+  wfState.img = null;
+  wfImageInput.value = '';
+  wfFileName.textContent = '📁 Cargar imagen propia (JPG, PNG, WebP)';
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+// Degradado
+[wfGradColor1, wfGradColor2, wfGradAngle].forEach(el => {
+  el.addEventListener('input', () => {
+    wfState.gradC1 = wfGradColor1.value;
+    wfState.gradC2 = wfGradColor2.value;
+    wfState.gradAngle = parseInt(wfGradAngle.value, 10);
+    wfGradAngleVal.textContent = `${wfState.gradAngle}°`;
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+document.querySelectorAll('.grad-chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    wfState.gradC1 = chip.dataset.c1;
+    wfState.gradC2 = chip.dataset.c2;
+    wfState.gradAngle = parseInt(chip.dataset.ang, 10);
+    wfGradColor1.value = wfState.gradC1;
+    wfGradColor2.value = wfState.gradC2;
+    wfGradAngle.value = String(wfState.gradAngle);
+    wfGradAngleVal.textContent = `${wfState.gradAngle}°`;
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+// Composición gráfica
+[wfPatternType, wfGraphicBg, wfGraphicAccent, wfPatternDensity].forEach(el => {
+  el.addEventListener('input', () => {
+    wfState.patternType = wfPatternType.value;
+    wfState.graphicBg = wfGraphicBg.value;
+    wfState.graphicAccent = wfGraphicAccent.value;
+    wfState.patternDensity = parseInt(wfPatternDensity.value, 10);
+    wfPatternDensityVal.textContent = String(wfState.patternDensity);
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+// Filtros de imagen
+[
+  [wfBrightness, wfBrightnessVal, 'brightness'],
+  [wfContrast, wfContrastVal, 'contrast'],
+  [wfSaturation, wfSaturationVal, 'saturation'],
+  [wfVignette, wfVignetteVal, 'vignette']
+].forEach(([input, label, key]) => {
+  input.addEventListener('input', () => {
+    wfState[key] = parseInt(input.value, 10);
+    label.textContent = `${wfState[key]}%`;
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+// Posición y color de dígitos
+document.querySelectorAll('.pos-chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    wfState.clockPos = chip.dataset.pos;
+    document.querySelectorAll('.pos-chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+wfDigitColor.addEventListener('input', () => {
+  wfState.digitColor = wfDigitColor.value;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+document.querySelectorAll('.color-dot').forEach(dotBtn => {
+  dotBtn.addEventListener('click', () => {
+    wfState.digitColor = dotBtn.dataset.color;
+    wfDigitColor.value = wfState.digitColor;
+    renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+  });
+});
+
+wfShowPreviewClock.addEventListener('change', () => {
+  wfState.showPreviewClock = wfShowPreviewClock.checked;
+  renderWatchfaceCanvas(wfCtx, wfState.showPreviewClock);
+});
+
+// Resolución y empaquetado
+[wfResPreset, wfCustomW, wfCustomH].forEach(el => {
+  el.addEventListener('change', updateWatchfaceResolution);
+});
+
+btnWfPack.addEventListener('click', () => {
+  packCanvasToRGB565();
+  showToast('Esfera convertida a RGB565');
+});
+
+btnWfDownloadBin.addEventListener('click', () => {
+  const bytes = wfState.packedBytes || packCanvasToRGB565();
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `clocktroller_${wfState.width}x${wfState.height}_${wfByteOrder.value}.bin`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast('Archivo .bin RGB565 descargado');
+});
+
+btnWfUploadBle.addEventListener('click', () => runWatchfaceTransfer(false));
+btnWfSimulate.addEventListener('click', () => runWatchfaceTransfer(true));
+btnWfCancelUpload.addEventListener('click', () => {
+  wfState.cancelRequested = true;
+});
 
 // -------------------------------------------------------------------------
 // 12. ARRANQUE INICIAL DE CLOCKTROLLER
