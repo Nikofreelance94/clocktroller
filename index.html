@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Clocktroller — Control LY716 / T900 Ultra 2</title>
+  <title>Clocktroller — Fase 2 · Watchface Studio (LY716)</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -17,7 +17,7 @@
         <div class="brand">
           <div class="brand-row">
             <h1>Clocktroller</h1>
-            <span class="phase-pill">Fase 1 · LY716</span>
+            <span class="phase-pill">Fase 2 · Studio</span>
           </div>
           <p id="hwInfoText" class="sub">Control directo por Web Bluetooth · Sin conectar</p>
         </div>
@@ -48,7 +48,8 @@
          NAVEGACIÓN PRINCIPAL (5 MÓDULOS)
          ===================================================== -->
     <nav class="tabs" aria-label="Módulos de Clocktroller">
-      <button class="tab-btn active" data-tab="tab-activity">Actividad</button>
+      <button class="tab-btn active" data-tab="tab-studio">Esferas</button>
+      <button class="tab-btn" data-tab="tab-activity">Actividad</button>
       <button class="tab-btn" data-tab="tab-settings">Ajustes</button>
       <button class="tab-btn" data-tab="tab-alarms">Alarmas</button>
       <button class="tab-btn" data-tab="tab-weather">Clima</button>
@@ -56,9 +57,315 @@
     </nav>
 
     <!-- =====================================================
+         PESTAÑA 0: WATCHFACE STUDIO (FASE 2 · CANVAS 2D + RGB565)
+         ===================================================== -->
+    <section id="tab-studio" class="tab-panel active">
+      <!-- Tarjeta 1: Lienzo interactivo con silueta del reloj -->
+      <div class="card">
+        <div class="card-head">
+          <h2>Watchface Studio</h2>
+          <span id="wfChannelBadge" class="mini-badge">Canal 0xFFFF: Sin conectar</span>
+        </div>
+        <p class="sub">
+          Diseña el fondo en tiempo real, arrastra tu imagen sobre la pantalla y conviértela a binario <code>RGB565</code>.
+        </p>
+
+        <!-- Silueta física estilo T900 Ultra 2 -->
+        <div class="watch-stage mt-12">
+          <div class="watch-chassis">
+            <div class="watch-btn-left" title="Botón acción"></div>
+            <div class="watch-crown" title="Corona giratoria"></div>
+            <div class="watch-btn-right" title="Botón lateral"></div>
+            <div class="watch-bezel">
+              <canvas id="wfCanvas" width="240" height="280" aria-label="Vista previa de esfera"></canvas>
+            </div>
+          </div>
+          <div class="stage-meta">
+            <span id="wfResLabel">240 × 280 px</span>
+            <span>·</span>
+            <span id="wfSizeLabel">134.4 KB (RGB565)</span>
+          </div>
+        </div>
+
+        <!-- Selector de tipo de fondo -->
+        <div class="wf-mode-tabs mt-12" role="tablist">
+          <button type="button" class="wf-mode-btn active" data-wf-mode="image">🖼 Imagen</button>
+          <button type="button" class="wf-mode-btn" data-wf-mode="gradient">🎨 Degradado</button>
+          <button type="button" class="wf-mode-btn" data-wf-mode="graphic">✦ Gráfico</button>
+        </div>
+
+        <!-- Panel Modo A: Imagen propia -->
+        <div id="wfPanelImage" class="wf-subpanel active mt-12">
+          <label class="upload-drop" for="wfImageInput">
+            <input id="wfImageInput" type="file" accept="image/*" />
+            <span id="wfFileName">📁 Cargar imagen propia (JPG, PNG, WebP)</span>
+          </label>
+
+          <div class="slider-group mt-10">
+            <div class="slider-head">
+              <label for="wfZoom">Zoom / Recorte</label>
+              <span id="wfZoomVal">100%</span>
+            </div>
+            <input id="wfZoom" type="range" min="50" max="250" value="100" />
+          </div>
+
+          <div class="grid-2">
+            <button id="btnWfCenterImg" type="button" class="btn secondary">⌖ Centrar imagen</button>
+            <button id="btnWfClearImg" type="button" class="btn secondary">✕ Quitar imagen</button>
+          </div>
+        </div>
+
+        <!-- Panel Modo B: Degradado -->
+        <div id="wfPanelGradient" class="wf-subpanel mt-12">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="wfGradColor1">Color 1</label>
+              <input id="wfGradColor1" type="color" value="#0f172a" class="color-input" />
+            </div>
+            <div>
+              <label class="field-label" for="wfGradColor2">Color 2</label>
+              <input id="wfGradColor2" type="color" value="#0284c7" class="color-input" />
+            </div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="wfGradAngle">Ángulo del degradado</label>
+              <span id="wfGradAngleVal">135°</span>
+            </div>
+            <input id="wfGradAngle" type="range" min="0" max="360" value="135" />
+          </div>
+
+          <label class="field-label">Paletas rápidas</label>
+          <div class="preset-swatches">
+            <button type="button" class="grad-chip" data-c1="#090d1a" data-c2="#0284c7" data-ang="135">Cyber Azul</button>
+            <button type="button" class="grad-chip" data-c1="#1f1024" data-c2="#f43f5e" data-ang="145">Atardecer</button>
+            <button type="button" class="grad-chip" data-c1="#062019" data-c2="#10b981" data-ang="120">Esmeralda</button>
+            <button type="button" class="grad-chip" data-c1="#1c1917" data-c2="#d97706" data-ang="160">Obsidiana</button>
+          </div>
+        </div>
+
+        <!-- Panel Modo C: Composición gráfica -->
+        <div id="wfPanelGraphic" class="wf-subpanel mt-12">
+          <label class="field-label" for="wfPatternType">Estilo de composición</label>
+          <select id="wfPatternType">
+            <option value="rings">Anillos concéntricos</option>
+            <option value="grid">Retícula retro / Cyber</option>
+            <option value="waves">Ondas minimalistas</option>
+            <option value="bauhaus">Geometría Bauhaus</option>
+          </select>
+
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="wfGraphicBg">Fondo base</label>
+              <input id="wfGraphicBg" type="color" value="#0b1120" class="color-input" />
+            </div>
+            <div>
+              <label class="field-label" for="wfGraphicAccent">Color de acento</label>
+              <input id="wfGraphicAccent" type="color" value="#38bdf8" class="color-input" />
+            </div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="wfPatternDensity">Densidad / Escala</label>
+              <span id="wfPatternDensityVal">6</span>
+            </div>
+            <input id="wfPatternDensity" type="range" min="3" max="14" value="6" />
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <!-- Ajustes de imagen y legibilidad -->
+        <div class="grid-2">
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="wfBrightness">Brillo</label>
+              <span id="wfBrightnessVal">100%</span>
+            </div>
+            <input id="wfBrightness" type="range" min="40" max="160" value="100" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="wfContrast">Contraste</label>
+              <span id="wfContrastVal">100%</span>
+            </div>
+            <input id="wfContrast" type="range" min="50" max="180" value="100" />
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="wfSaturation">Saturación</label>
+              <span id="wfSaturationVal">100%</span>
+            </div>
+            <input id="wfSaturation" type="range" min="0" max="200" value="100" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="wfVignette">Viñeta oscura</label>
+              <span id="wfVignetteVal">20%</span>
+            </div>
+            <input id="wfVignette" type="range" min="0" max="85" value="20" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Tarjeta 2: Posición y color de la hora -->
+      <div class="card">
+        <h2>Posición y color de la hora</h2>
+        <p class="sub">
+          El reloj dibuja los dígitos en vivo encima de tu fondo; aquí defines su ubicación y color para el comando BLE.
+        </p>
+
+        <label class="field-label mt-10">Ubicación de los dígitos</label>
+        <div class="pos-grid">
+          <button type="button" class="pos-chip active" data-pos="top">⬆ Arriba</button>
+          <button type="button" class="pos-chip" data-pos="bottom">⬇ Abajo</button>
+          <button type="button" class="pos-chip" data-pos="left">⬅ Izquierda</button>
+          <button type="button" class="pos-chip" data-pos="right">➡ Derecha</button>
+        </div>
+
+        <div class="color-row mt-12">
+          <div class="color-picker-wrap">
+            <label class="field-label" for="wfDigitColor">Color de dígitos</label>
+            <input id="wfDigitColor" type="color" value="#ffffff" class="color-input" />
+          </div>
+          <div class="swatch-bar">
+            <button type="button" class="color-dot" data-color="#ffffff" style="background:#ffffff;" title="Blanco"></button>
+            <button type="button" class="color-dot" data-color="#0a101d" style="background:#0a101d;" title="Negro"></button>
+            <button type="button" class="color-dot" data-color="#38bdf8" style="background:#38bdf8;" title="Cian"></button>
+            <button type="button" class="color-dot" data-color="#facc15" style="background:#facc15;" title="Amarillo"></button>
+            <button type="button" class="color-dot" data-color="#fb7185" style="background:#fb7185;" title="Coral"></button>
+            <button type="button" class="color-dot" data-color="#4ade80" style="background:#4ade80;" title="Verde"></button>
+          </div>
+        </div>
+
+        <label class="checkbox-row mt-10">
+          <input id="wfShowPreviewClock" type="checkbox" checked />
+          <span>Mostrar vista previa de la hora sobre el lienzo (solo referencia visual)</span>
+        </label>
+      </div>
+
+      <!-- Tarjeta 3: Empaquetador RGB565 y subida controlada por BLE -->
+      <div class="card">
+        <h2>Empaquetador RGB565 y subida BLE</h2>
+        <p class="sub">
+          Calibra estos parámetros con tu captura HCI de Android (<code>btsnoop_hci.log</code>) antes de subir al hardware.
+        </p>
+
+        <div class="grid-2 mt-12">
+          <div>
+            <label class="field-label" for="wfResPreset">Resolución de pantalla</label>
+            <select id="wfResPreset">
+              <option value="240x280" selected>240 × 280 (T900 Ultra 2 común)</option>
+              <option value="240x284">240 × 284</option>
+              <option value="240x286">240 × 286</option>
+              <option value="240x240">240 × 240 (Cuadrada)</option>
+              <option value="320x385">320 × 385 (HD)</option>
+              <option value="custom">Personalizada...</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wfByteOrder">Orden de bytes RGB565</label>
+            <select id="wfByteOrder">
+              <option value="be" selected>Big-Endian (MSB primero)</option>
+              <option value="le">Little-Endian (LSB primero)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="wfCustomResRow" class="grid-2" style="display: none;">
+          <div>
+            <label class="field-label" for="wfCustomW">Ancho (px)</label>
+            <input id="wfCustomW" type="number" min="80" max="480" value="240" />
+          </div>
+          <div>
+            <label class="field-label" for="wfCustomH">Alto (px)</label>
+            <input id="wfCustomH" type="number" min="80" max="480" value="280" />
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div>
+            <label class="field-label" for="wfChannelSelect">Canal datos</label>
+            <select id="wfChannelSelect">
+              <option value="ffff" selected>0xFFFF (FF22)</option>
+              <option value="uart">UART (6e400002)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wfChunkSize">Paquete (bytes)</label>
+            <select id="wfChunkSize">
+              <option value="20">20 B (Seguro)</option>
+              <option value="64">64 B</option>
+              <option value="128">128 B</option>
+              <option value="180" selected>180 B (Rápido)</option>
+              <option value="240">240 B (Máx)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="wfDelayMs">Pausa (ms)</label>
+            <input id="wfDelayMs" type="number" min="5" max="150" value="18" />
+          </div>
+        </div>
+
+        <details class="recipe-details mt-10">
+          <summary>Receta binaria avanzada (Tramas Inicio / Fin de tu captura HCI)</summary>
+          <div class="recipe-body">
+            <label class="field-label" for="wfHeaderHex">Trama de inicio por 6e400002 (Hex opcional)</label>
+            <input id="wfHeaderHex" type="text" placeholder="Pega aquí la trama de inicio capturada en Wireshark..." />
+
+            <label class="field-label" for="wfFooterHex">Trama de cierre por 6e400002 (Hex opcional)</label>
+            <input id="wfFooterHex" type="text" placeholder="Pega aquí la trama final capturada en Wireshark..." />
+
+            <label class="checkbox-row">
+              <input id="wfWaitAck" type="checkbox" />
+              <span>Esperar respuesta ACK en 0xFF11 cada 4 KB antes de continuar</span>
+            </label>
+          </div>
+        </details>
+
+        <!-- Caja de resumen binario + barra de progreso -->
+        <div class="upload-box mt-12">
+          <div class="upload-head">
+            <span id="wfUploadStatus">Listo para empaquetar</span>
+            <strong id="wfUploadPct">0%</strong>
+          </div>
+          <div class="progress-track">
+            <div id="wfProgressFill" class="progress-fill" style="width: 0%;"></div>
+          </div>
+          <div id="wfUploadMeta" class="upload-meta">
+            Paquetes: 0 / 0 · Velocidad: -- KB/s · Respuestas 0xFF11: 0
+          </div>
+        </div>
+
+        <div id="wfHexPreview" class="inspector-box mt-10">
+          Pulsa "Empaquetar RGB565" para inspeccionar los primeros bytes binarios y el tamaño exacto.
+        </div>
+
+        <div class="grid-2 mt-12">
+          <button id="btnWfPack" type="button" class="btn secondary">⚙ Empaquetar RGB565</button>
+          <button id="btnWfDownloadBin" type="button" class="btn secondary" disabled>⬇ Descargar .bin</button>
+        </div>
+
+        <div class="grid-2 mt-10">
+          <button id="btnWfUploadBle" type="button" class="btn primary" disabled data-needs-ble>🚀 Subir al reloj (BLE)</button>
+          <button id="btnWfSimulate" type="button" class="btn secondary">🧪 Simular subida</button>
+        </div>
+
+        <button id="btnWfCancelUpload" type="button" class="btn danger mt-10" style="display: none;">
+          ✖ Cancelar transferencia
+        </button>
+      </div>
+    </section>
+
+    <!-- =====================================================
          PESTAÑA 1: TABLERO DE ACTIVIDAD EN VIVO (0x15 + 0x2A19)
          ===================================================== -->
-    <section id="tab-activity" class="tab-panel active">
+    <section id="tab-activity" class="tab-panel">
       <div class="card">
         <div class="card-head">
           <h2>Actividad del día</h2>
